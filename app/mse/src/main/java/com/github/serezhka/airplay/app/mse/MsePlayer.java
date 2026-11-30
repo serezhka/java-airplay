@@ -3,6 +3,7 @@ package com.github.serezhka.airplay.app.mse;
 import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.protocol.media.EndListDuration;
 import com.github.serezhka.airplay.protocol.media.VideoStreamInfo;
+import com.github.serezhka.airplay.server.NowPlayingArtwork;
 import com.github.serezhka.airplay.server.Playback;
 import lombok.extern.slf4j.Slf4j;
 
@@ -355,6 +356,20 @@ public class MsePlayer implements Playback, AutoCloseable {
     }
 
     @Override
+    public void onArtwork(NowPlayingArtwork artwork) {
+        if (artwork == null || artwork.isEmpty()) {
+            media.clearArtwork();
+            return;
+        }
+        media.setArtwork(artwork.mimeType(), artwork.bytes());
+    }
+
+    @Override
+    public void clearArtwork() {
+        media.clearArtwork();
+    }
+
+    @Override
     public void onPlaylist(String playlistUri) {
         ensureBrowserAsync();
         audioConfigured = false;
@@ -379,6 +394,7 @@ public class MsePlayer implements Playback, AutoCloseable {
             try {
                 media.stopMirror();
                 media.stopHls();
+                media.clearArtwork();
                 if (media.isMirrorActive() || media.isHlsActive()) {
                     log.info("MSE presentation end aborted — new session already active");
                     return;

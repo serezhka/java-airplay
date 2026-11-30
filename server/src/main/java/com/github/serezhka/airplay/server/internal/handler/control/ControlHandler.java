@@ -6,6 +6,7 @@ import com.dd.plist.PropertyListParser;
 import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.protocol.media.VideoStreamInfo;
 import com.github.serezhka.airplay.server.AirPlayConfig;
+import com.github.serezhka.airplay.server.NowPlayingArtwork;
 import com.github.serezhka.airplay.server.Playback;
 import com.github.serezhka.airplay.server.internal.handler.audio.AudioResendRequests;
 import com.github.serezhka.airplay.server.internal.handler.audio.AudioRtpInfo;
@@ -387,6 +388,12 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                         log.warn("Invalid RTSP volume line: {}", line);
                     }
                 }
+            }
+        } else if (NowPlayingArtwork.isArtworkContentType(contentType) && request.content().isReadable()) {
+            byte[] bytes = ByteBufUtil.getBytes(request.content());
+            if (bytes.length > 0) {
+                airPlayConsumer.onArtwork(new NowPlayingArtwork(contentType, bytes));
+                log.debug("RTSP artwork {} bytes contentType={}", bytes.length, contentType);
             }
         }
         var response = responses.createRtspResponse(request);
@@ -855,6 +862,11 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 reason,
                 sessionId == null ? "" : " session=" + sessionId);
         sessionManager.clearScreenMirrorSeen();
+        try {
+            airPlayConsumer.clearArtwork();
+        } catch (Exception e) {
+            log.debug("clearArtwork on presentation end ignored: {}", e.toString());
+        }
         airPlayConsumer.onPresentationEnded();
     }
 

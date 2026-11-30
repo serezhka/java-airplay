@@ -2,8 +2,9 @@ package com.github.serezhka.airplay.app.common.dump;
 
 import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.protocol.media.VideoStreamInfo;
-import com.github.serezhka.airplay.server.Playback;
 import com.github.serezhka.airplay.server.ControlExchange;
+import com.github.serezhka.airplay.server.NowPlayingArtwork;
+import com.github.serezhka.airplay.server.Playback;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 
@@ -120,6 +121,16 @@ public class DumpingAirPlayConsumer implements Playback {
     @Override
     public double volume() {
         return player.volume();
+    }
+
+    @Override
+    public void onArtwork(NowPlayingArtwork artwork) {
+        player.onArtwork(artwork);
+    }
+
+    @Override
+    public void clearArtwork() {
+        player.clearArtwork();
     }
 
     @Override

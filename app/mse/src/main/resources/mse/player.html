@@ -44,6 +44,23 @@
       letter-spacing: 0.02em;
     }
     @keyframes mse-spin { to { transform: rotate(360deg); } }
+    /* Audio-only Now Playing cover (hidden during mirror/HLS). */
+    #artwork {
+      position: absolute; inset: 0;
+      display: none;
+      align-items: center; justify-content: center;
+      background: #000;
+      z-index: 1;
+      pointer-events: none;
+    }
+    #artwork.visible { display: flex; }
+    #artwork img {
+      max-width: min(72vw, 72vh);
+      max-height: min(72vw, 72vh);
+      object-fit: contain;
+      border-radius: 8px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+    }
   </style>
   <script src="jmuxer.min.js"></script>
   <script src="hls.min.js"></script>
@@ -53,6 +70,7 @@
 <body>
 <div id="stage">
   <video id="player" autoplay playsinline></video>
+  <div id="artwork" aria-hidden="true"><img id="artwork-img" alt=""/></div>
   <div id="loader" class="hidden" aria-live="polite">
     <div class="gear" aria-hidden="true"></div>
     <div class="loader-label">Starting…</div>
@@ -62,6 +80,8 @@
 (function () {
   const video = document.getElementById('player');
   const loader = document.getElementById('loader');
+  const artwork = document.getElementById('artwork');
+  const artworkImg = document.getElementById('artwork-img');
   let hls = null;
   let jmuxer = null;
   let mirrorWs = null;
@@ -475,9 +495,30 @@
   function stopAll() {
     stopHls(hlsEpoch);
     stopMirror();
+    clearArtworkUi();
     mode = 'idle';
     video.classList.add('idle');
     hideLoader();
+  }
+
+  function showArtwork(url) {
+    if (!url) return;
+    artworkImg.onload = function () {
+      artwork.classList.add('visible');
+      artwork.setAttribute('aria-hidden', 'false');
+      video.classList.add('idle');
+      hideLoader();
+    };
+    artworkImg.onerror = function () {
+      log('artwork load failed: ' + url);
+    };
+    artworkImg.src = url;
+  }
+
+  function clearArtworkUi() {
+    artwork.classList.remove('visible');
+    artwork.setAttribute('aria-hidden', 'true');
+    artworkImg.removeAttribute('src');
   }
 
   function markActive() {
@@ -712,6 +753,10 @@
       video.volume = volumeLinear;
       video.muted = (mode === 'mirror') || volumeLinear === 0;
       if (gainNode) gainNode.gain.value = volumeLinear;
+    } else if (cmd === 'showArtwork') {
+      showArtwork(msg.url);
+    } else if (cmd === 'clearArtwork') {
+      clearArtworkUi();
     }
   }
 

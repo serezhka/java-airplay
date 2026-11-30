@@ -116,6 +116,17 @@ public interface Playback {
         return 1.0;
     }
 
+    /**
+     * Album artwork from RTSP {@code SET_PARAMETER} ({@code image/jpeg} / {@code image/png}).
+     * Audio-only receivers may show a cover; mirror/HLS UIs typically ignore or hide it.
+     */
+    default void onArtwork(NowPlayingArtwork artwork) {
+    }
+
+    /** Clear the current cover (audio teardown / presentation end). */
+    default void clearArtwork() {
+    }
+
     default void onControlExchange(ControlExchange exchange) {
     }
 

@@ -124,6 +124,30 @@ class MseMediaServerTest {
     }
 
     @Test
+    void artworkIsServedAndCleared() throws Exception {
+        Path dir = Files.createTempDirectory("mse-art-");
+        extractAssets(dir);
+        try (MseMediaServer server = new MseMediaServer()) {
+            server.start(dir);
+            byte[] jpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, 1, 2, 3};
+            server.setArtwork("image/jpeg", jpeg);
+            HttpClient client = HttpClient.newHttpClient();
+            HttpResponse<byte[]> art = client.send(
+                    HttpRequest.newBuilder(URI.create(server.pageUrl() + "artwork")).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, art.statusCode());
+            assertEquals(jpeg.length, art.body().length);
+            assertTrue(art.headers().firstValue("content-type").orElse("").startsWith("image/jpeg"));
+
+            server.clearArtwork();
+            HttpResponse<byte[]> gone = client.send(
+                    HttpRequest.newBuilder(URI.create(server.pageUrl() + "artwork")).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(404, gone.statusCode());
+        }
+    }
+
+    @Test
     void hlsClockReportsPlayingImmediatelyAndHonorsPauseSeek() throws Exception {
         Path dir = Files.createTempDirectory("mse-hls-clock-");
         extractAssets(dir);
