@@ -102,7 +102,6 @@ final class MseMediaServer implements AutoCloseable {
     private final Object artworkLock = new Object();
     private volatile byte[] artworkBytes;
     private volatile String artworkMime = "image/jpeg";
-    private final AtomicInteger artworkGeneration = new AtomicInteger();
     private final Object pendingAudioLock = new Object();
     private final ArrayDeque<byte[]> pendingAudioAus = new ArrayDeque<>();
     private int pendingAudioBytes;
@@ -247,11 +246,10 @@ final class MseMediaServer implements AutoCloseable {
             applyVolume();
             return;
         }
-        // Audio-only Music: no mirror/HLS — still must replay configure + cover.
+        // Audio-only Music: no mirror/HLS — still must replay configure.
         if (pushAudioConfigureIfPresent()) {
             log.info("MSE resync audio configure → late control client");
         }
-        pushArtworkIfPresent();
         applyVolume();
     }
 
@@ -274,49 +272,32 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     private void sendStartMirrorControl(int fps, int epoch) {
-        // Cover is for audio-only; hide when video takes the stage.
-        sendControl("{\"cmd\":\"clearArtwork\"}");
+        clearArtwork();
         sendControl("{\"cmd\":\"startMirror\",\"wsUrl\":\"" + mirrorWsUrl()
                 + "\",\"audioWsUrl\":\"" + audioWsUrl() + "\",\"fps\":" + fps
                 + ",\"epoch\":" + epoch + "}");
     }
 
     /**
-     * Publish album artwork for audio-only Now Playing. Served at {@code GET /artwork};
-     * the page shows it when not in mirror/HLS.
+     * Hold album artwork from RTSP for audio-only sessions. Served at {@code GET /artwork};
+     * not pushed to the page (no cover rendering in the MSE player).
      */
     void setArtwork(String mimeType, byte[] bytes) {
         if (bytes == null || bytes.length == 0) {
             clearArtwork();
             return;
         }
-        int gen;
         synchronized (artworkLock) {
             artworkBytes = bytes.clone();
             artworkMime = mimeType == null || mimeType.isBlank() ? "image/jpeg" : mimeType;
-            gen = artworkGeneration.incrementAndGet();
         }
-        sendControl("{\"cmd\":\"showArtwork\",\"url\":" + jsonString("/artwork?v=" + gen) + "}");
-        log.info("MSE artwork {} bytes mime={} gen={}", bytes.length, artworkMime, gen);
+        log.debug("MSE artwork held {} bytes mime={}", bytes.length, artworkMime);
     }
 
     void clearArtwork() {
         synchronized (artworkLock) {
             artworkBytes = null;
-            artworkGeneration.incrementAndGet();
         }
-        sendControl("{\"cmd\":\"clearArtwork\"}");
-    }
-
-    private void pushArtworkIfPresent() {
-        int gen;
-        synchronized (artworkLock) {
-            if (artworkBytes == null || artworkBytes.length == 0) {
-                return;
-            }
-            gen = artworkGeneration.get();
-        }
-        sendControl("{\"cmd\":\"showArtwork\",\"url\":" + jsonString("/artwork?v=" + gen) + "}");
     }
 
     /**
@@ -444,7 +425,7 @@ final class MseMediaServer implements AutoCloseable {
         // Same-origin proxy: Chromium page cannot fetch AirPlay :control /playlist (no CORS)
         // and cannot fetch googlevideo segment URLs either.
         String proxied = hlsProxyUrl(playlistUri);
-        sendControl("{\"cmd\":\"clearArtwork\"}");
+        clearArtwork();
         sendControl("{\"cmd\":\"startHls\",\"url\":" + jsonString(proxied)
                 + ",\"epoch\":" + epoch + "}");
         applyVolume();
@@ -888,7 +869,6 @@ final class MseMediaServer implements AutoCloseable {
                         controlClients.add(ctx.channel());
                         log.info("MSE control client connected");
                         applyVolume();
-                        pushArtworkIfPresent();
                         // Full presentation resync waits for page "ready" (see handleControlMessage).
                     }
                 });

@@ -5,8 +5,8 @@ import java.util.Objects;
 
 /**
  * Album / track artwork from RTSP {@code SET_PARAMETER} ({@code image/jpeg}, {@code image/png}).
- * Players may show it for audio-only sessions; tray / other surfaces can listen later via
- * {@link Playback#onArtwork(NowPlayingArtwork)}.
+ * Delivered via {@link Playback#onArtwork(NowPlayingArtwork)}; display is optional (players
+ * may hold or dump it without rendering a cover).
  */
 public record NowPlayingArtwork(String contentType, byte[] bytes) {
 

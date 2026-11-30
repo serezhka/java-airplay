@@ -118,12 +118,12 @@ public interface Playback {
 
     /**
      * Album artwork from RTSP {@code SET_PARAMETER} ({@code image/jpeg} / {@code image/png}).
-     * Audio-only receivers may show a cover; mirror/HLS UIs typically ignore or hide it.
+     * Default no-op — receivers may hold/dump without rendering.
      */
     default void onArtwork(NowPlayingArtwork artwork) {
     }
 
-    /** Clear the current cover (audio teardown / presentation end). */
+    /** Drop held artwork (presentation end / mirror or HLS taking the stage). */
     default void clearArtwork() {
     }
 
