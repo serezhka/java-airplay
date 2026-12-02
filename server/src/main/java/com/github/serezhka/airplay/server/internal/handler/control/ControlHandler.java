@@ -425,8 +425,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 case AUDIO -> {
                     // Music track boundaries often TEARDOWN+SETUP quickly — keep player briefly.
                     airPlayConsumer.onAudioSrcDisconnect();
-                    session.getAudioServer().stop();
-                    session.getAudioControlServer().stop();
+                    stopSessionAudio(session, "RTSP TEARDOWN audio");
                     scheduleAudioOnlyPresentationEnd(session.getId());
                 }
                 case VIDEO -> {
@@ -442,9 +441,14 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         } else {
             airPlayConsumer.onAudioSrcDisconnect();
             airPlayConsumer.onVideoSrcDisconnect();
-            session.getAudioServer().stop();
-            session.getAudioControlServer().stop();
-            session.getVideoServer().stop();
+            stopSessionAudio(session, "RTSP TEARDOWN full");
+            try {
+                if (session.getVideoServer() != null) {
+                    session.getVideoServer().stop();
+                }
+            } catch (Exception e) {
+                log.debug("Video stop on full TEARDOWN ignored: {}", e.toString());
+            }
             // Full session teardown only — stream-specific TEARDOWN must not stop HLS.
             if (session.getHlsPlaylistState() != null) {
                 log.info("RTSP TEARDOWN (full): stopping HLS session {}", session.getId());
