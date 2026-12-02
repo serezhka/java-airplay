@@ -6,16 +6,21 @@ import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
 import lombok.extern.slf4j.Slf4j;
 
+/**
+ * Inbound audio-control UDP (timing sync, etc.). Live path does not request or inject
+ * RTP retransmits — packets are logged at debug only.
+ */
 @Slf4j
 public class AudioControlHandler extends SimpleChannelInboundHandler<DatagramPacket> {
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket msg) {
         ByteBuf content = msg.content();
-        int contentLength = content.readableBytes();
-        byte[] contentBytes = new byte[contentLength];
-        content.readBytes(contentBytes);
-        int type = contentBytes[1] & ~0x80;
-        log.debug("Got audio control packet, type: {}, length: {}", type, contentLength);
+        int readable = content.readableBytes();
+        if (readable < 2) {
+            return;
+        }
+        int typeByte = content.getByte(content.readerIndex() + 1) & 0x7F;
+        log.debug("Audio control packet type={} len={} from={}", typeByte, readable, msg.sender());
     }
 }
