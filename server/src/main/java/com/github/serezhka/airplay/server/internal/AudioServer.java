@@ -4,7 +4,6 @@ import com.github.serezhka.airplay.protocol.FairPlaySession;
 import com.github.serezhka.airplay.server.Playback;
 import com.github.serezhka.airplay.server.internal.decoder.AudioDecoder;
 import com.github.serezhka.airplay.server.internal.handler.audio.AudioHandler;
-import com.github.serezhka.airplay.server.internal.handler.audio.AudioResendRequests;
 import com.github.serezhka.airplay.server.internal.handler.audio.AudioRtpInfo;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
@@ -30,7 +29,6 @@ public class AudioServer implements Runnable {
 
     private Thread thread;
     private Playback airPlayConsumer;
-    private AudioResendRequests resendRequests = AudioResendRequests.NOOP;
     private volatile Channel serverChannel;
     private volatile AudioHandler audioHandler;
 
@@ -38,12 +36,7 @@ public class AudioServer implements Runnable {
     private int port;
 
     public void start(Playback airPlayConsumer) throws InterruptedException {
-        start(airPlayConsumer, AudioResendRequests.NOOP);
-    }
-
-    public void start(Playback airPlayConsumer, AudioResendRequests resendRequests) throws InterruptedException {
         this.airPlayConsumer = airPlayConsumer;
-        this.resendRequests = resendRequests != null ? resendRequests : AudioResendRequests.NOOP;
         thread = new Thread(this);
         thread.start();
         synchronized (this) {
@@ -52,10 +45,6 @@ public class AudioServer implements Runnable {
     }
 
     public void stop() {
-        AudioResendRequests resend = resendRequests;
-        if (resend instanceof AudioControlServer control) {
-            control.setRetransmitSink(null);
-        }
         Channel ch = serverChannel;
         if (ch != null) {
             ch.close();
@@ -66,7 +55,6 @@ public class AudioServer implements Runnable {
             thread.interrupt();
             thread = null;
             airPlayConsumer = null;
-            resendRequests = AudioResendRequests.NOOP;
         }
     }
 
@@ -86,18 +74,10 @@ public class AudioServer implements Runnable {
         }
     }
 
-    public void setStreamLatency(int frames, int sampleRateHz) {
-        AudioHandler handler = audioHandler;
-        if (handler != null) {
-            handler.setStreamLatency(frames, sampleRateHz);
-        }
-    }
-
     @Override
     public void run() {
         var bootstrap = new Bootstrap();
         EventLoopGroup workerGroup = NettyEventLoops.sharedWorker();
-        AudioResendRequests resend = this.resendRequests;
 
         try {
             bootstrap
@@ -108,11 +88,8 @@ public class AudioServer implements Runnable {
                     .handler(new ChannelInitializer<DatagramChannel>() {
                         @Override
                         public void initChannel(final DatagramChannel ch) {
-                            AudioHandler handler = new AudioHandler(airPlay, airPlayConsumer, resend);
+                            AudioHandler handler = new AudioHandler(airPlay, airPlayConsumer);
                             audioHandler = handler;
-                            if (resend instanceof AudioControlServer control) {
-                                control.setRetransmitSink(handler::offer);
-                            }
                             ch.pipeline().addLast("audioDecoder", new DatagramPacketDecoder(new AudioDecoder()));
                             ch.pipeline().addLast("audioHandler", handler);
                         }

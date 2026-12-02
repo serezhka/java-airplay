@@ -19,27 +19,21 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
 
     private final FrameDecryptor decryptor;
     private final Playback playback;
-    private final AudioResendRequests resend;
     private final LongSupplier clock;
     private final AudioRtpBuffer buffer = new AudioRtpBuffer();
 
     public AudioHandler(FairPlaySession airPlay, Playback playback) {
-        this(airPlay::decryptAudio, playback, AudioResendRequests.NOOP, System::nanoTime);
+        this(airPlay::decryptAudio, playback, System::nanoTime);
     }
 
-    public AudioHandler(FairPlaySession airPlay, Playback playback, AudioResendRequests resend) {
-        this(airPlay::decryptAudio, playback, resend, System::nanoTime);
-    }
-
-    AudioHandler(FrameDecryptor decryptor, Playback playback, AudioResendRequests resend, LongSupplier clock) {
+    AudioHandler(FrameDecryptor decryptor, Playback playback, LongSupplier clock) {
         this.decryptor = decryptor;
         this.playback = playback;
-        this.resend = resend != null ? resend : AudioResendRequests.NOOP;
         this.clock = clock != null ? clock : System::nanoTime;
     }
 
     AudioHandler(FrameDecryptor decryptor, Playback playback) {
-        this(decryptor, playback, AudioResendRequests.NOOP, System::nanoTime);
+        this(decryptor, playback, System::nanoTime);
     }
 
     public synchronized void reset() {
@@ -53,17 +47,12 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
         buffer.flush(info != null ? info : AudioRtpInfo.empty());
     }
 
-    /** Session stream latency (frames @ sample rate) for resend give-up. */
-    public synchronized void setStreamLatency(int frames, int sampleRateHz) {
-        buffer.setStreamLatency(frames, sampleRateHz);
-    }
-
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         offer((AudioPacket) msg);
     }
 
-    /** Data-port RTP or control-port resend reply — same reorder path. */
+    /** Data-port RTP — reorder, then emit or skip expired holes. */
     public void offer(AudioPacket packet) {
         if (packet == null) {
             return;
@@ -72,17 +61,6 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
             long now = clock.getAsLong();
             buffer.offer(packet, now);
             drain(now);
-            // Resend requests need multi-second buffering; live path leaves this off
-            // (see AudioRtpBuffer.resendRequestsEnabled) and skips holes instead.
-            if (AudioRtpBuffer.resendRequestsEnabled) {
-                for (AudioRtpBuffer.Resend gap : buffer.dueResends(now)) {
-                    try {
-                        resend.requestResend(gap.firstSeq(), gap.count());
-                    } catch (Exception e) {
-                        log.debug("Audio resend request failed: {}", e.toString());
-                    }
-                }
-            }
         }
     }
 

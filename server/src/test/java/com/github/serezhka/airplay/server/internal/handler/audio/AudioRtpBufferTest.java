@@ -3,8 +3,6 @@ package com.github.serezhka.airplay.server.internal.handler.audio;
 import com.github.serezhka.airplay.server.internal.packet.AudioPacket;
 import org.junit.jupiter.api.Test;
 
-import java.util.List;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -43,82 +41,18 @@ class AudioRtpBufferTest {
     }
 
     @Test
-    void resendDueAfterFirstCheckThenInterval() {
-        boolean prev = AudioRtpBuffer.resendRequestsEnabled;
-        AudioRtpBuffer.resendRequestsEnabled = true;
-        try {
-            AudioRtpBuffer buf = new AudioRtpBuffer();
-            buf.offer(packet(1), 0L);
-            buf.pollReady();
-            buf.offer(packet(4), 0L);
-
-            assertTrue(buf.dueResends(AudioRtpBuffer.RESEND_FIRST_NS - 1).isEmpty());
-
-            List<AudioRtpBuffer.Resend> first = buf.dueResends(AudioRtpBuffer.RESEND_FIRST_NS);
-            assertEquals(List.of(new AudioRtpBuffer.Resend(2, 2)), first);
-
-            assertTrue(buf.dueResends(AudioRtpBuffer.RESEND_FIRST_NS + 1).isEmpty());
-
-            List<AudioRtpBuffer.Resend> retry = buf.dueResends(
-                    AudioRtpBuffer.RESEND_FIRST_NS + AudioRtpBuffer.RESEND_INTERVAL_NS);
-            assertEquals(List.of(new AudioRtpBuffer.Resend(2, 2)), retry);
-        } finally {
-            AudioRtpBuffer.resendRequestsEnabled = prev;
-        }
-    }
-
-    @Test
-    void liveGiveUpIsShortWhenResendDisabled() {
-        assertTrue(!AudioRtpBuffer.resendRequestsEnabled);
-        AudioRtpBuffer buf = new AudioRtpBuffer();
-        buf.setStreamLatency(88_200, 44_100);
-        assertEquals(AudioRtpBuffer.LIVE_GIVE_UP_NS, buf.giveUpNs());
-    }
-
-    @Test
     void skipExpiredMissingAdvancesReadHead() {
-        boolean prev = AudioRtpBuffer.resendRequestsEnabled;
-        AudioRtpBuffer.resendRequestsEnabled = true;
-        try {
-            AudioRtpBuffer buf = new AudioRtpBuffer();
-            // 1.0 s latency → give-up = 0.75 s (latency − 0.25 s tail margin).
-            buf.setStreamLatency(44_100, 44_100);
-            long giveUp = buf.giveUpNs();
-            assertEquals(750_000_000L, giveUp);
+        AudioRtpBuffer buf = new AudioRtpBuffer();
+        assertEquals(AudioRtpBuffer.GIVE_UP_NS, buf.giveUpNs());
 
-            buf.offer(packet(50), 0L);
-            buf.pollReady();
-            buf.offer(packet(53), 0L);
+        buf.offer(packet(50), 0L);
+        buf.pollReady();
+        buf.offer(packet(53), 0L);
 
-            assertEquals(0, buf.skipExpiredMissing(giveUp - 1));
-            assertEquals(2, buf.skipExpiredMissing(giveUp));
-            assertEquals(53, buf.pollReady().orElseThrow().getSequenceNumber());
-            assertEquals(0, buf.missingCount());
-        } finally {
-            AudioRtpBuffer.resendRequestsEnabled = prev;
-        }
-    }
-
-    @Test
-    void resendStopsWhenPastLatencyAwareGiveUp() {
-        boolean prev = AudioRtpBuffer.resendRequestsEnabled;
-        AudioRtpBuffer.resendRequestsEnabled = true;
-        try {
-            AudioRtpBuffer buf = new AudioRtpBuffer();
-            buf.setStreamLatency(44_100, 44_100);
-            long giveUp = buf.giveUpNs();
-
-            buf.offer(packet(1), 0L);
-            buf.pollReady();
-            buf.offer(packet(3), 0L);
-
-            assertEquals(List.of(new AudioRtpBuffer.Resend(2, 1)),
-                    buf.dueResends(AudioRtpBuffer.RESEND_FIRST_NS));
-            assertTrue(buf.dueResends(giveUp).isEmpty(), "too late for further resends");
-            assertEquals(1, buf.skipExpiredMissing(giveUp));
-        } finally {
-            AudioRtpBuffer.resendRequestsEnabled = prev;
-        }
+        assertEquals(0, buf.skipExpiredMissing(AudioRtpBuffer.GIVE_UP_NS - 1));
+        assertEquals(2, buf.skipExpiredMissing(AudioRtpBuffer.GIVE_UP_NS));
+        assertEquals(53, buf.pollReady().orElseThrow().getSequenceNumber());
+        assertEquals(0, buf.missingCount());
     }
 
     @Test
@@ -181,7 +115,6 @@ class AudioRtpBufferTest {
         assertEquals(12, buf.pollReady().orElseThrow().getSequenceNumber());
         assertTrue(buf.pollReady().isEmpty());
 
-        // Pending rejects pre-flush timestamps until a post-flush packet arrives.
         buf.offer(packet(13, 2400), 2L);
         assertTrue(buf.pollReady().isEmpty());
         buf.offer(packet(13, 2600), 3L);
@@ -195,7 +128,7 @@ class AudioRtpBufferTest {
         buf.offer(packet(11, 2000), 0L);
         assertTrue(buf.flush(AudioRtpInfo.of(50, 9000L)) >= 2);
         assertEquals(50, buf.nextRead());
-        buf.offer(packet(49, 8999), 1L); // before rtptime — dropped by pending
+        buf.offer(packet(49, 8999), 1L);
         assertTrue(buf.pollReady().isEmpty());
         buf.offer(packet(50, 9000), 2L);
         assertEquals(50, buf.pollReady().orElseThrow().getSequenceNumber());

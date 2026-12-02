@@ -52,4 +52,20 @@ class PresentationEndPolicyTest {
     void controlDropWithoutOtherMediaEndsPresentation() {
         assertEquals(END, PresentationEndPolicy.afterControlChannelDrop(false, false));
     }
+
+    @Test
+    void audioOnlyIdleEndsWhenNothingActive() {
+        assertEquals(END, PresentationEndPolicy.afterAudioOnlyIdle(false, false, false));
+    }
+
+    @Test
+    void audioOnlyIdleKeepsWhenAudioReturns() {
+        assertEquals(KEEP, PresentationEndPolicy.afterAudioOnlyIdle(true, false, false));
+    }
+
+    @Test
+    void audioOnlyIdleKeepsDuringMirrorOrHls() {
+        assertEquals(KEEP, PresentationEndPolicy.afterAudioOnlyIdle(false, true, false));
+        assertEquals(KEEP, PresentationEndPolicy.afterAudioOnlyIdle(false, false, true));
+    }
 }

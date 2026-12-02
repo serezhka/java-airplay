@@ -67,13 +67,13 @@ public interface Playback {
     void onAudioSrcDisconnect();
 
     /**
-     * RTP audio hole was abandoned after resend give-up. Stateful codecs should re-init.
+     * RTP audio timeline jumped (large hole skipped). Stateful codecs should re-init.
      */
     default void onAudioDiscontinuity() {
     }
 
     /**
-     * Contiguous missing RTP packets were skipped after resend give-up.
+     * Contiguous missing RTP packets were skipped after the live reorder give-up.
      * Small gaps are normally concealed by simply advancing (no codec reset);
      * larger holes fall back to {@link #onAudioDiscontinuity()}.
      */

@@ -2,45 +2,18 @@ package com.github.serezhka.airplay.server.internal.handler.audio;
 
 import com.github.serezhka.airplay.server.internal.packet.AudioPacket;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Optional;
 
 /**
- * Power-of-two RTP reorder window: mark gaps, accept late fills, skip after give-up.
- *
- * <p>RTP resend request pacing ({@link #dueResends}: first check 100 ms, then every
- * 250 ms; latency-aware give-up) is kept and unit-tested, but
- * {@link #resendRequestsEnabled} is {@code false} for the live receiver. Waiting for
- * retransmits only pays off with a multi-second playout buffer and fights Music/mirror
- * low-latency — holes are skipped after {@link #LIVE_GIVE_UP_NS} (audible gap) instead.
- * Flip the flag (and wire {@link AudioResendRequests} again) only for buffered experiments.
+ * Power-of-two RTP reorder window for live audio: mark gaps, accept late fills within a
+ * short window, then skip missing slots (audible gap) instead of waiting for retransmits.
  */
 final class AudioRtpBuffer {
 
     static final int CAPACITY = 512;
-    static final long RESEND_FIRST_NS = 100_000_000L;
-    static final long RESEND_INTERVAL_NS = 250_000_000L;
-    /**
-     * Last-check (0.10 s) + backend buffer (0.15 s): stop requesting when remaining
-     * lead time before assumed playout falls below this.
-     */
-    static final long RESEND_TAIL_MARGIN_NS = 250_000_000L;
-    /** ~2 s lead at 44.1 kHz — classic AirPlay buffer when resend is enabled. */
-    static final int DEFAULT_LATENCY_FRAMES = 88_200;
-    static final int DEFAULT_SAMPLE_RATE_HZ = 44_100;
-    /** Live path: short reorder window, then drop the hole (no resend wait). */
-    static final long LIVE_GIVE_UP_NS = 40_000_000L;
-
-    /**
-     * Off by default for low-latency. Package-visible so unit tests can flip it when
-     * exercising the resend request / latency-aware give-up path.
-     */
-    static boolean resendRequestsEnabled = false;
-
-    record Resend(int firstSeq, int count) {
-    }
+    /** ~40 ms reorder wait, then drop the hole — keeps Music/mirror low-latency. */
+    static final long GIVE_UP_NS = 40_000_000L;
 
     private static final byte EMPTY = 0;
     private static final byte MISSING = 1;
@@ -50,7 +23,6 @@ final class AudioRtpBuffer {
     private final AudioPacket[] packets = new AudioPacket[CAPACITY];
     private final byte[] state = new byte[CAPACITY];
     private final long[] missingSinceNs = new long[CAPACITY];
-    private final long[] lastResendNs = new long[CAPACITY];
 
     /** Next sequence to emit; {@code -1} before the first packet. */
     private int nextRead = -1;
@@ -61,46 +33,18 @@ final class AudioRtpBuffer {
      * (FLUSH/RECORD {@code rtptime=} point, exclusive keep).
      */
     private long pendingFlushRtp = NO_PENDING_FLUSH;
-    private long latencyNs = framesToNs(DEFAULT_LATENCY_FRAMES, DEFAULT_SAMPLE_RATE_HZ);
 
     void reset() {
         Arrays.fill(state, EMPTY);
         Arrays.fill(packets, null);
         Arrays.fill(missingSinceNs, 0L);
-        Arrays.fill(lastResendNs, 0L);
         nextRead = -1;
         writeNext = -1;
         pendingFlushRtp = NO_PENDING_FLUSH;
-        // Keep stream latency across flush/reset — RECORD/sync set it for the session.
     }
 
-    /**
-     * Stream latency in RTP frames at {@code sampleRateHz}. Used for resend cut-off /
-     * give-up. Invalid values are ignored.
-     */
-    void setStreamLatency(int frames, int sampleRateHz) {
-        if (frames <= 0 || sampleRateHz <= 0) {
-            return;
-        }
-        latencyNs = framesToNs(frames, sampleRateHz);
-    }
-
-    long latencyNs() {
-        return latencyNs;
-    }
-
-    /**
-     * Age after which a missing slot is abandoned (and no further resends).
-     * Live (resend off): {@link #LIVE_GIVE_UP_NS}.
-     * Resend on: {@code max(first+interval, latency − tailMargin)}.
-     */
     long giveUpNs() {
-        if (!resendRequestsEnabled) {
-            return LIVE_GIVE_UP_NS;
-        }
-        long fromLatency = latencyNs - RESEND_TAIL_MARGIN_NS;
-        long minWindow = RESEND_FIRST_NS + RESEND_INTERVAL_NS;
-        return Math.max(minWindow, fromLatency);
+        return GIVE_UP_NS;
     }
 
     /**
@@ -136,12 +80,10 @@ final class AudioRtpBuffer {
         }
         if (pendingFlushRtp != NO_PENDING_FLUSH) {
             long ts = packet.getTimestamp() & 0xFFFF_FFFFL;
-            // Drop when ts < flush point (exclusive keep at equality).
             if (signedTsDiff(ts, pendingFlushRtp) > 0) {
                 packet.available(false);
                 return;
             }
-            // First packet at/after flush point — clear pending filter.
             pendingFlushRtp = NO_PENDING_FLUSH;
         }
 
@@ -197,13 +139,14 @@ final class AudioRtpBuffer {
 
     /**
      * If the read head has been missing past give-up, drop the contiguous hole.
+     *
      * @return number of sequences skipped (0 if still waiting)
      */
     int skipExpiredMissing(long nowNs) {
         if (nextRead < 0 || state[idx(nextRead)] != MISSING) {
             return 0;
         }
-        if (nowNs - missingSinceNs[idx(nextRead)] < giveUpNs()) {
+        if (nowNs - missingSinceNs[idx(nextRead)] < GIVE_UP_NS) {
             return 0;
         }
         int skipped = 0;
@@ -213,35 +156,6 @@ final class AudioRtpBuffer {
             skipped++;
         }
         return skipped;
-    }
-
-    List<Resend> dueResends(long nowNs) {
-        List<Resend> out = new ArrayList<>();
-        if (nextRead < 0 || writeNext < 0) {
-            return out;
-        }
-        int runStart = -1;
-        int runLen = 0;
-        for (int seq = nextRead; seq != writeNext; seq = succ(seq)) {
-            int i = idx(seq);
-            if (state[i] == MISSING && resendDue(i, nowNs)) {
-                lastResendNs[i] = nowNs;
-                if (runStart < 0) {
-                    runStart = seq;
-                    runLen = 1;
-                } else {
-                    runLen++;
-                }
-            } else if (runStart >= 0) {
-                out.add(new Resend(runStart, runLen));
-                runStart = -1;
-                runLen = 0;
-            }
-        }
-        if (runStart >= 0) {
-            out.add(new Resend(runStart, runLen));
-        }
-        return out;
     }
 
     int nextRead() {
@@ -273,7 +187,6 @@ final class AudioRtpBuffer {
             writeNext = target;
             return 0;
         }
-        // Drop everything currently buffered; resume expecting {@code target}.
         for (int seq = nextRead; seq != writeNext; seq = succ(seq)) {
             if (state[idx(seq)] != EMPTY) {
                 dropped++;
@@ -300,7 +213,6 @@ final class AudioRtpBuffer {
                     dropped++;
                 }
             } else if (state[i] == MISSING) {
-                // Unknown timestamp for a hole before flush — drop the marker.
                 clear(seq);
                 dropped++;
             }
@@ -311,25 +223,11 @@ final class AudioRtpBuffer {
         return dropped;
     }
 
-    private boolean resendDue(int i, long nowNs) {
-        long age = nowNs - missingSinceNs[i];
-        if (age < RESEND_FIRST_NS || age >= giveUpNs()) {
-            return false;
-        }
-        long last = lastResendNs[i];
-        return last == 0L || nowNs - last >= RESEND_INTERVAL_NS;
-    }
-
-    static long framesToNs(int frames, int sampleRateHz) {
-        return frames * 1_000_000_000L / sampleRateHz;
-    }
-
     private void placeReady(int seq, AudioPacket packet) {
         int i = idx(seq);
         packets[i] = packet;
         state[i] = READY;
         missingSinceNs[i] = 0L;
-        lastResendNs[i] = 0L;
     }
 
     private void markMissing(int seq, long nowNs) {
@@ -340,7 +238,6 @@ final class AudioRtpBuffer {
         packets[i] = null;
         state[i] = MISSING;
         missingSinceNs[i] = nowNs;
-        lastResendNs[i] = 0L;
     }
 
     private void clear(int seq) {
@@ -352,7 +249,6 @@ final class AudioRtpBuffer {
         packets[i] = null;
         state[i] = EMPTY;
         missingSinceNs[i] = 0L;
-        lastResendNs[i] = 0L;
     }
 
     private static int idx(int seq) {

@@ -49,6 +49,18 @@ final class PresentationEndPolicy {
     }
 
     /**
+     * Delayed end after RTSP AUDIO TEARDOWN. Music often TEARDOWN+SETUP within a second —
+     * keep while any audio/video/HLS is (or became) active; otherwise end so Chromium
+     * does not hang after a real disconnect.
+     */
+    static Decision afterAudioOnlyIdle(boolean anyAudioRunning, boolean anyVideoRunning, boolean anyHlsLeft) {
+        if (anyAudioRunning || anyVideoRunning || anyHlsLeft) {
+            return Decision.KEEP;
+        }
+        return Decision.END;
+    }
+
+    /**
      * Control TCP dropped without TEARDOWN (phone force-quit / Wi-Fi blip). End when
      * nothing else is presenting; keep if another session still has HLS/video.
      */

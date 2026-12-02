@@ -8,7 +8,6 @@ import com.github.serezhka.airplay.protocol.media.VideoStreamInfo;
 import com.github.serezhka.airplay.server.AirPlayConfig;
 import com.github.serezhka.airplay.server.NowPlayingArtwork;
 import com.github.serezhka.airplay.server.Playback;
-import com.github.serezhka.airplay.server.internal.handler.audio.AudioResendRequests;
 import com.github.serezhka.airplay.server.internal.handler.audio.AudioRtpInfo;
 import com.github.serezhka.airplay.server.internal.handler.session.Session;
 import com.github.serezhka.airplay.server.internal.handler.session.SessionManager;
@@ -282,14 +281,11 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
             switch (mediaStreamInfo.get().getStreamType()) {
                 case AUDIO -> {
                     cancelAudioOnlyPresentationEnd();
-                    // Music→Mirror (or a second phone) must not leave foreign UDP audio ports open.
-                    stopForeignAudioServers(session.getId());
+                    // Music and mirror use different RTSP session ids — stop foreign audio UDP first.
+                    stopForeignAudio(session.getId());
                     airPlayConsumer.onAudioFormat((AudioStreamInfo) mediaStreamInfo.get());
                     session.getAudioControlServer().start();
-                    // Live low-latency: do not wire control as a resend requester
-                    // (AudioRtpBuffer.resendRequestsEnabled=false). Pass the control
-                    // server here only when experimenting with buffered resend.
-                    session.getAudioServer().start(airPlayConsumer, AudioResendRequests.NOOP);
+                    session.getAudioServer().start(airPlayConsumer);
                     bindControlSession(ctx, session.getId());
                     log.info("SESSION mode=AUDIO session={} audioPort={} controlPort={}",
                             session.getId(),
@@ -302,7 +298,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 case VIDEO -> {
                     cancelAudioOnlyPresentationEnd();
                     sessionManager.markScreenMirrorSeen();
-                    stopForeignAudioServers(session.getId());
+                    stopForeignAudio(session.getId());
                     airPlayConsumer.onVideoFormat((VideoStreamInfo) mediaStreamInfo.get());
                     // MSE: wait for Chromium /control before advertising the video port so the
                     // phone does not push into a black window. Pairing is already done.
@@ -499,11 +495,11 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         }
         ScheduledFuture<?> future = GlobalEventExecutor.INSTANCE.schedule(() -> {
             audioOnlyEndFuture.set(null);
-            if (anyVideoServerRunning() || anySessionHasHls() || anyAudioServerRunning()) {
-                return;
-            }
+            boolean audio = anyAudioServerRunning();
+            boolean video = anyVideoServerRunning();
+            boolean hls = anySessionHasHls();
             applyPresentationEnd(
-                    PresentationEndPolicy.Decision.END,
+                    PresentationEndPolicy.afterAudioOnlyIdle(audio, video, hls),
                     "audio-only idle after TEARDOWN",
                     sessionId);
         }, AUDIO_ONLY_END_DELAY_SECONDS, TimeUnit.SECONDS);
@@ -893,35 +889,48 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
     }
 
     /**
-     * Music and mirror use different RTSP session ids; without this, old Music UDP ports
-     * stay bound and ALAC keeps feeding the player under AAC-ELD.
+     * Stop audio UDP on every session except {@code keepSessionId}. Music and mirror use
+     * different RTSP ids; without this, old ALAC ports keep feeding under AAC-ELD.
      */
-    private void stopForeignAudioServers(String keepSessionId) {
+    private void stopForeignAudio(String keepSessionId) {
         boolean any = false;
         for (Session s : sessionManager.allSessions()) {
             if (keepSessionId != null && keepSessionId.equals(s.getId())) {
                 continue;
             }
-            try {
-                if (s.getAudioServer() != null && s.getAudioServer().isRunning()) {
-                    s.getAudioServer().stop();
-                    any = true;
-                    if (s.getAudioControlServer() != null) {
-                        s.getAudioControlServer().stop();
-                    }
-                }
-            } catch (Exception e) {
-                log.debug("Foreign audio stop ignored: {}", e.toString());
+            if (stopSessionAudio(s, "foreign")) {
+                any = true;
             }
         }
         if (any) {
-            log.info("Stopped foreign audio servers (keep session={})", keepSessionId);
+            log.info("Stopped foreign audio (keep session={})", keepSessionId);
             try {
                 airPlayConsumer.onAudioSrcDisconnect();
             } catch (Exception e) {
                 log.debug("Foreign audio disconnect ignored: {}", e.toString());
             }
         }
+    }
+
+    /** @return true if an audio data server was running and stopped */
+    private boolean stopSessionAudio(Session session, String reason) {
+        boolean stopped = false;
+        try {
+            if (session.getAudioServer() != null && session.getAudioServer().isRunning()) {
+                session.getAudioServer().stop();
+                stopped = true;
+            }
+        } catch (Exception e) {
+            log.debug("Audio stop ({}) ignored: {}", reason, e.toString());
+        }
+        try {
+            if (session.getAudioControlServer() != null) {
+                session.getAudioControlServer().stop();
+            }
+        } catch (Exception e) {
+            log.debug("Audio control stop ({}) ignored: {}", reason, e.toString());
+        }
+        return stopped;
     }
 
     /**
@@ -938,17 +947,8 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
             return;
         }
         log.info("{}: cleaning session {}", reason, sessionId);
-        boolean hadAudio = false;
+        boolean hadAudio = stopSessionAudio(session, reason);
         boolean hadVideo = false;
-        try {
-            if (session.getAudioServer() != null && session.getAudioServer().isRunning()) {
-                hadAudio = true;
-                session.getAudioServer().stop();
-                session.getAudioControlServer().stop();
-            }
-        } catch (Exception e) {
-            log.debug("Audio stop on {}: {}", reason, e.toString());
-        }
         try {
             if (session.getVideoServer() != null && session.getVideoServer().isRunning()) {
                 hadVideo = true;
