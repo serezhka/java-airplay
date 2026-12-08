@@ -12,6 +12,8 @@ import java.util.Optional;
 final class AudioRtpBuffer {
 
     static final int CAPACITY = 512;
+    /** How far behind the read head a sequence may sit and still be a redundant copy. */
+    static final int REDUNDANT_BACKSTEP = 32;
     /** ~40 ms reorder wait, then drop the hole — keeps Music/mirror low-latency. */
     static final long GIVE_UP_NS = 40_000_000L;
 
@@ -116,6 +118,12 @@ final class AudioRtpBuffer {
             if (cur == MISSING || cur == EMPTY) {
                 placeReady(seq, packet);
             }
+            return;
+        }
+        // Mirror AAC-ELD repeats the last few sequence numbers (redundant copies).
+        // A short rewind is a duplicate. Resetting the timeline here replays old
+        // frames into the decoder and the sound breaks up.
+        if (fromRead < 0 && fromRead >= -REDUNDANT_BACKSTEP) {
             return;
         }
 

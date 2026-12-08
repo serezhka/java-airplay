@@ -11,9 +11,11 @@ import lombok.Getter;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,6 +48,8 @@ public class HlsPlaylistState {
     private String lastMasterBody;
     /** Unfiltered FCUP master — AVC rewrite can hide ad→content changes. */
     private String lastRawMasterBody;
+    /** Media URIs the sender answered with empty/404 FCUP — skip on the next AVC pick. */
+    private final Set<String> failedMediaUris = new HashSet<>();
     private volatile boolean waitingForMasterChange;
     private volatile boolean postEosMediaRefreshing;
     private volatile boolean postEosMediaChanged;
@@ -271,6 +275,26 @@ public class HlsPlaylistState {
         return true;
     }
 
+    public String getLastRawMasterBody() {
+        return lastRawMasterBody;
+    }
+
+    public Set<String> failedMediaUris() {
+        return Set.copyOf(failedMediaUris);
+    }
+
+    /** @return true if this URI was not already marked failed */
+    public boolean noteFailedMediaUri(String remoteUri) {
+        if (remoteUri == null || remoteUri.isBlank()) {
+            return false;
+        }
+        return failedMediaUris.add(normalizeUri(remoteUri));
+    }
+
+    public boolean isFailedMediaUri(String remoteUri) {
+        return remoteUri != null && failedMediaUris.contains(normalizeUri(remoteUri));
+    }
+
     /**
      * After ad EOS the sender often keeps the same master URI list and only updates mediadata.
      * Re-queue media FCUP so we can detect that and restart.
@@ -373,12 +397,13 @@ public class HlsPlaylistState {
             String normalized = normalizeUri(uri);
             if (HlsMediaUriClassifier.isLikelyVideo(normalized)) {
                 videoMediaUris.add(normalized);
-                pendingMediaUris.add(normalized);
             } else {
                 audioOrOther.add(normalized);
             }
         }
-        // Prefetch video before dozens of audio-language alternatives.
+        // Plain video URI first. A language-bound video path is not in the master and
+        // comes back empty (206); the listed itag is the one the sender fills.
+        pendingMediaUris.addAll(videoMediaUris);
         pendingMediaUris.addAll(audioOrOther);
         nextMediaUriIndex = 0;
     }
@@ -409,6 +434,20 @@ public class HlsPlaylistState {
 
     public boolean hasMoreMediaUris() {
         return nextMediaUriIndex < pendingMediaUris.size();
+    }
+
+    private int videoFallbackAttempts;
+
+    /**
+     * One lower rung after a video FCUP 404. A longer walk was answered with 404
+     * on every remaining mediadata URI in that session.
+     */
+    public boolean tryConsumeVideoFallback() {
+        if (videoFallbackAttempts >= 1) {
+            return false;
+        }
+        videoFallbackAttempts++;
+        return true;
     }
 
     /** Stop FCUP media prefetch (e.g. on EOS) so late responses don't starve master refresh. */

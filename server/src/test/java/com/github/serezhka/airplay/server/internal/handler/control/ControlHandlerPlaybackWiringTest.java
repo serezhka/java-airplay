@@ -269,6 +269,40 @@ class ControlHandlerPlaybackWiringTest {
     }
 
     @Test
+    void videoSetupKeepsMusicAudioUntilMirrorAudioReplacesIt() throws Exception {
+        Session music = sessions.getSession("music-session");
+        music.getAudioServer().start(playback);
+        Session mirror = null;
+        try {
+            assertTrue(music.getAudioServer().isRunning());
+            // EmbeddedChannel has no parent socket, so the video SETUP response NPEs
+            // after the session decision. The audio port must already have been left up.
+            try {
+                channel.writeInbound(rtspSetup("mirror-session", AirPlayStreamType.SCREEN));
+                channel.checkException();
+            } catch (NullPointerException expected) {
+                assertTrue(String.valueOf(expected.getMessage()).contains("parent")
+                        || expected.getMessage() == null);
+            }
+            mirror = sessions.getSession("mirror-session");
+            assertTrue(music.getAudioServer().isRunning(), "mirror video stopped Music audio");
+            assertFalse(playback.events().contains("audioDisconnect"));
+
+            writeInbound(rtspSetup("mirror-session", AirPlayStreamType.AUDIO_REALTIME));
+            assertFalse(music.getAudioServer().isRunning(), "mirror audio left Music port open");
+            assertTrue(playback.eventsContainInOrder("audioDisconnect", "audioFormat"));
+        } finally {
+            music.getAudioServer().stop();
+            music.getAudioControlServer().stop();
+            if (mirror != null) {
+                mirror.getVideoServer().stop();
+                mirror.getAudioServer().stop();
+                mirror.getAudioControlServer().stop();
+            }
+        }
+    }
+
+    @Test
     void rtspTeardownFullStopsMirrorAudioAndHls() throws Exception {
         seedHlsStarted();
         // Plist without "streams" → full session teardown (audio + video + HLS).
@@ -286,6 +320,28 @@ class ControlHandlerPlaybackWiringTest {
         assertTrue(playback.eventsContainInOrder("playlistRemoved"));
         assertTrue(playback.eventsContainInOrder("presentationEnded"));
         assertNull(sessions.getSession(SESSION).getHlsPlaylistState());
+    }
+
+    private FullHttpRequest rtspSetup(String sessionId, int streamType) throws Exception {
+        NSDictionary stream = new NSDictionary();
+        stream.put("type", streamType);
+        if (streamType == AirPlayStreamType.AUDIO_REALTIME) {
+            stream.put("ct", 2);
+            stream.put("spf", 352);
+            stream.put("audioFormat", 0x40000);
+        }
+        NSArray streams = new NSArray(1);
+        streams.setValue(0, stream);
+        NSDictionary setup = new NSDictionary();
+        setup.put("streams", streams);
+        byte[] body = BinaryPropertyListWriter.writeToArray(setup);
+        FullHttpRequest req = new DefaultFullHttpRequest(
+                RtspVersions.RTSP_1_0, RtspMethods.SETUP, "/",
+                Unpooled.wrappedBuffer(body));
+        req.headers().set("Active-Remote", sessionId);
+        req.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/x-apple-binary-plist");
+        req.headers().set(HttpHeaderNames.CONTENT_LENGTH, body.length);
+        return req;
     }
 
     private FullHttpRequest rtspTeardownWithStream(int streamType) throws Exception {

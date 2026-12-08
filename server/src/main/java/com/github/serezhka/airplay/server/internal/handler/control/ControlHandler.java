@@ -32,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
@@ -51,6 +52,9 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
      */
     private static final String SESSION_IDLE_HANDLER = "airplaySessionIdle";
     private static final int SESSION_IDLE_SECONDS = 120;
+
+    /** Bumped on each mirror VIDEO SETUP so a leftover socket cannot hide the new picture. */
+    private final AtomicInteger mirrorEpoch = new AtomicInteger();
     /** After audio-only TEARDOWN, end presentation unless SETUP returns quickly (next track). */
     private static final int AUDIO_ONLY_END_DELAY_SECONDS = 3;
 
@@ -74,7 +78,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         this.airPlayConsumer = airPlayConsumer;
         this.responses = new ControlResponses(airPlayConsumer, () -> pendingRequestBody);
         this.hlsPlaylistHttp = new HlsPlaylistHttp(
-                sessionManager, hlsFcupService, hlsSession, airPlayConsumer, responses);
+                sessionManager, hlsFcupService, hlsSession, airPlayConsumer, responses, airPlayConfig);
     }
 
     @Override
@@ -283,14 +287,19 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                     cancelAudioOnlyPresentationEnd();
                     // Music and mirror use different RTSP session ids — stop foreign audio UDP first.
                     stopForeignAudio(session.getId());
-                    airPlayConsumer.onAudioFormat((AudioStreamInfo) mediaStreamInfo.get());
+                    // A second AUDIO SETUP on this session must not leave the previous UDP port feeding.
+                    stopSessionAudio(session, "audio SETUP");
+                    AudioStreamInfo audioInfo = (AudioStreamInfo) mediaStreamInfo.get();
+                    session.getAudioServer().compressionType(audioInfo.getCompressionType());
+                    airPlayConsumer.onAudioFormat(audioInfo);
                     session.getAudioControlServer().start();
                     session.getAudioServer().start(airPlayConsumer);
                     bindControlSession(ctx, session.getId());
-                    log.info("SESSION mode=AUDIO session={} audioPort={} controlPort={}",
+                    log.info("SESSION mode=AUDIO session={} audioPort={} controlPort={} {}",
                             session.getId(),
                             session.getAudioServer().getPort(),
-                            session.getAudioControlServer().getPort());
+                            session.getAudioControlServer().getPort(),
+                            audioInfo);
                     var setup = PropertyListUtil.prepareSetupAudioResponse(session.getAudioServer().getPort(),
                             session.getAudioControlServer().getPort());
                     response.content().writeBytes(setup);
@@ -298,7 +307,13 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 case VIDEO -> {
                     cancelAudioOnlyPresentationEnd();
                     sessionManager.markScreenMirrorSeen();
-                    stopForeignAudio(session.getId());
+                    int epoch = mirrorEpoch.incrementAndGet();
+                    // Do not stop Music audio here. The sender pauses the track if that
+                    // port dies before mirror audio SETUP replaces it.
+                    // Previous mirror TCP (other session, or a restart of this one) must not
+                    // keep painting after this SETUP. Its socket close is a stale epoch.
+                    stopForeignVideo(session.getId());
+                    stopSessionVideo(session);
                     airPlayConsumer.onVideoFormat((VideoStreamInfo) mediaStreamInfo.get());
                     // MSE: wait for Chromium /control before advertising the video port so the
                     // phone does not push into a black window. Pairing is already done.
@@ -307,7 +322,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
-                    session.getVideoServer().start(airPlayConsumer);
+                    session.getVideoServer().start(airPlayConsumer, epoch, mirrorEpoch::get);
                     bindControlSession(ctx, session.getId());
                     log.info("SESSION mode=MIRROR session={} videoPort={}",
                             session.getId(), session.getVideoServer().getPort());
@@ -439,9 +454,13 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 }
             }
         } else {
-            airPlayConsumer.onAudioSrcDisconnect();
             airPlayConsumer.onVideoSrcDisconnect();
             stopSessionAudio(session, "RTSP TEARDOWN full");
+            // Another session may already be carrying mirror audio. Disconnecting the
+            // player here stops that codec and the sender shows a pause.
+            if (!anyAudioServerRunning()) {
+                airPlayConsumer.onAudioSrcDisconnect();
+            }
             try {
                 if (session.getVideoServer() != null) {
                     session.getVideoServer().stop();
@@ -455,7 +474,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 hlsSession.stopHlsPlayback(session);
             }
             applyPresentationEnd(
-                    PresentationEndPolicy.afterFullTeardown(anySessionHasHls()),
+                    PresentationEndPolicy.afterFullTeardown(anySessionHasHls(), anyVideoServerRunning()),
                     "RTSP TEARDOWN (full)",
                     session.getId());
             ctx.channel().attr(BOUND_SESSION_ID).set(null);
@@ -658,6 +677,10 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 // this rate=0 locally; playing has to follow it.
                 log.debug("rate=0 during scrub gesture session={}", session.getId());
                 hlsSession.reannounceAfterScrubRateZero(session);
+            } else if (hls != null && hls.isAwaitingPresentation()) {
+                // rate=0 before the first frame of this item is not a user pause.
+                // Pausing here stops the retargeted pipeline from ever producing that frame.
+                log.debug("Ignoring rate=0 until the picture session={}", session.getId());
             } else if (hls != null) {
                 hls.armRateZero();
                 // Freeze the picture now; formal paused (playbackRate=0 + reverse event) still
@@ -678,11 +701,11 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
             if (wasPaused) {
                 airPlayConsumer.onResume();
             }
-            // rate=1 can arrive before the first frame; wait for the picture callback.
-            if (hls == null || !hls.isAwaitingPresentation()) {
-                hlsFcupService.sendPlaybackStateEvent(session, "playing");
-            } else {
+            // rate=1 before the first frame, and before mediadata exists, stays on loading.
+            if (hls != null && (hls.isAwaitingPresentation() || !hls.isPlaybackStarted())) {
                 log.debug("Holding playing until the picture session={}", session.getId());
+            } else {
+                hlsFcupService.sendPlaybackStateEvent(session, "playing");
             }
         }
 
@@ -861,6 +884,10 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         log.info("{}: ending presentation{}",
                 reason,
                 sessionId == null ? "" : " session=" + sessionId);
+        // A newer mirror session can replace the picture without stopping the previous
+        // TCP accept thread. End of presentation must close every leftover mirror socket
+        // or the last frame stays on screen after the phone is gone.
+        stopLeftoverMirrorVideo(reason);
         sessionManager.clearScreenMirrorSeen();
         try {
             airPlayConsumer.clearArtwork();
@@ -868,6 +895,25 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
             log.debug("clearArtwork on presentation end ignored: {}", e.toString());
         }
         airPlayConsumer.onPresentationEnded();
+    }
+
+    private void stopForeignVideo(String keepSessionId) {
+        for (Session s : sessionManager.allSessions()) {
+            if (keepSessionId != null && keepSessionId.equals(s.getId())) {
+                continue;
+            }
+            stopSessionVideo(s);
+        }
+    }
+
+    private void stopSessionVideo(Session session) {
+        try {
+            if (session.getVideoServer() != null && session.getVideoServer().isRunning()) {
+                session.getVideoServer().stop();
+            }
+        } catch (Exception e) {
+            log.debug("Video stop ignored: {}", e.toString());
+        }
     }
 
     private void stopLeftoverMirrorVideo(String reason) {

@@ -1,5 +1,6 @@
 package com.github.serezhka.airplay.server.internal.handler.audio;
 
+import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.server.Playback;
 import com.github.serezhka.airplay.server.internal.packet.AudioPacket;
 import org.junit.jupiter.api.Test;
@@ -151,6 +152,49 @@ class AudioHandlerTest {
         handler.offer(packet(3));
 
         assertEquals(List.of(1, 3), emitted);
+    }
+
+    @Test
+    void aacEldRedundantCopiesDoNotRestartTimeline() {
+        List<Integer> emitted = new ArrayList<>();
+        AudioHandler handler = handler(recording(emitted), new AtomicLong());
+        // Mirror AAC-ELD repeats recent sequence numbers: 10, 10, 11, 10, 11, 12, 11, 12, 13.
+        int[] seqs = {10, 10, 11, 10, 11, 12, 11, 12, 13};
+        for (int seq : seqs) {
+            handler.offer(packet(seq));
+        }
+        assertEquals(List.of(10, 11, 12, 13), emitted);
+    }
+
+    @Test
+    void noDataMarkerIsNotDelivered() {
+        List<Integer> emitted = new ArrayList<>();
+        AtomicInteger decrypts = new AtomicInteger();
+        AudioHandler handler = new AudioHandler((a, n) -> decrypts.incrementAndGet(),
+                recording(emitted), new AtomicLong()::get);
+        byte[] marker = new byte[]{0x00, 0x68, 0x34, 0x00};
+        AudioPacket p = AudioPacket.builder().sequenceNumber(1).available(true).encodedAudioSize(4).build();
+        p.encodedAudio(buf -> System.arraycopy(marker, 0, buf, 0, 4));
+        handler.offer(p);
+        handler.offer(packet(2));
+        assertEquals(1, decrypts.get());
+        assertEquals(List.of(2), emitted);
+    }
+
+    @Test
+    void aacEldDropsAesZeroPadding() {
+        assertEquals(20, AudioHandler.auLength(padded(20, 32), 32, AudioStreamInfo.CompressionType.AAC_ELD));
+        assertEquals(32, AudioHandler.auLength(padded(32, 32), 32, AudioStreamInfo.CompressionType.ALAC));
+        byte[] exact = new byte[]{1, 2, 3};
+        assertEquals(3, AudioHandler.auLength(exact, 3, AudioStreamInfo.CompressionType.AAC));
+    }
+
+    private static byte[] padded(int payload, int size) {
+        byte[] audio = new byte[size];
+        for (int i = 0; i < payload; i++) {
+            audio[i] = 1;
+        }
+        return audio;
     }
 
     private static AudioHandler handler(Playback playback, AtomicLong clock) {

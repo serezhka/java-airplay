@@ -43,9 +43,15 @@ final class PresentationEndPolicy {
         return anyHlsLeft ? Decision.KEEP : Decision.END;
     }
 
-    /** RTSP full TEARDOWN (no stream list) after local A/V/HLS cleanup. */
-    static Decision afterFullTeardown(boolean anyHlsLeft) {
-        return anyHlsLeft ? Decision.KEEP : Decision.END;
+    /**
+     * RTSP full TEARDOWN (no stream list) after local A/V/HLS cleanup.
+     * Music uses its own session; mirror video may already be up on another id.
+     */
+    static Decision afterFullTeardown(boolean anyHlsLeft, boolean anyVideoRunning) {
+        if (anyHlsLeft || anyVideoRunning) {
+            return Decision.KEEP;
+        }
+        return Decision.END;
     }
 
     /**

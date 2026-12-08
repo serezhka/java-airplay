@@ -33,6 +33,7 @@ public class MsePlayer implements Playback, AutoCloseable {
 
     /** Same ASC as iOS AirPlay mirror / GStreamer aac-eld ({@code codec_data=f8e85000}). */
     private static final byte[] ASC_ELD_44100_2 = hex("f8e85000");
+    private static final byte[] ASC_ELD_48000_2 = hex("f8e65000");
     private static final byte[] ASC_LC_44100_2 = hex("1210");
 
     private static final String[] ASSETS = {
@@ -301,7 +302,10 @@ public class MsePlayer implements Playback, AutoCloseable {
         int ch = channels(info);
         switch (type) {
             case AAC_ELD -> {
-                media.configureAac("aac-eld", rate, ch, ASC_ELD_44100_2);
+                boolean hz48 = info.getAudioFormat() == AudioStreamInfo.AudioFormat.AAC_ELD_48000_2
+                        || info.getAudioFormat() == AudioStreamInfo.AudioFormat.AAC_ELD_48000_1;
+                media.configureAac("aac-eld", hz48 ? 48_000 : rate, ch,
+                        hz48 ? ASC_ELD_48000_2 : ASC_ELD_44100_2);
                 audioConfigured = true;
                 if (!reopen) {
                     log.info("MSE audio fdk-wasm AAC-ELD {}Hz x{}", rate, ch);

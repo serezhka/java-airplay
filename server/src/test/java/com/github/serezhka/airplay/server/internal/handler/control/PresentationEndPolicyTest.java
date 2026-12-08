@@ -40,12 +40,17 @@ class PresentationEndPolicyTest {
 
     @Test
     void fullTeardownWithoutHlsEndsPresentation() {
-        assertEquals(END, PresentationEndPolicy.afterFullTeardown(false));
+        assertEquals(END, PresentationEndPolicy.afterFullTeardown(false, false));
     }
 
     @Test
     void fullTeardownWhileOtherSessionHasHlsKeepsPresentation() {
-        assertEquals(KEEP, PresentationEndPolicy.afterFullTeardown(true));
+        assertEquals(KEEP, PresentationEndPolicy.afterFullTeardown(true, false));
+    }
+
+    @Test
+    void fullTeardownWhileMirrorVideoIsUpKeepsPresentation() {
+        assertEquals(KEEP, PresentationEndPolicy.afterFullTeardown(false, true));
     }
 
     @Test

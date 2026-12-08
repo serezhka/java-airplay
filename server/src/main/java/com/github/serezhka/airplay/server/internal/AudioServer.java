@@ -1,6 +1,7 @@
 package com.github.serezhka.airplay.server.internal;
 
 import com.github.serezhka.airplay.protocol.FairPlaySession;
+import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.server.Playback;
 import com.github.serezhka.airplay.server.internal.decoder.AudioDecoder;
 import com.github.serezhka.airplay.server.internal.handler.audio.AudioHandler;
@@ -27,6 +28,7 @@ public class AudioServer implements Runnable {
 
     private final FairPlaySession airPlay;
 
+    private volatile AudioStreamInfo.CompressionType compressionType;
     private Thread thread;
     private Playback airPlayConsumer;
     private volatile Channel serverChannel;
@@ -34,6 +36,10 @@ public class AudioServer implements Runnable {
 
     @Getter
     private int port;
+
+    public void compressionType(AudioStreamInfo.CompressionType compressionType) {
+        this.compressionType = compressionType;
+    }
 
     public void start(Playback airPlayConsumer) throws InterruptedException {
         this.airPlayConsumer = airPlayConsumer;
@@ -89,6 +95,7 @@ public class AudioServer implements Runnable {
                         @Override
                         public void initChannel(final DatagramChannel ch) {
                             AudioHandler handler = new AudioHandler(airPlay, airPlayConsumer);
+                            handler.compressionType(compressionType);
                             audioHandler = handler;
                             ch.pipeline().addLast("audioDecoder", new DatagramPacketDecoder(new AudioDecoder()));
                             ch.pipeline().addLast("audioHandler", handler);

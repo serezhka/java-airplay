@@ -10,26 +10,39 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.handler.timeout.IdleStateHandler;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.net.InetSocketAddress;
+import java.util.concurrent.TimeUnit;
+import java.util.function.IntSupplier;
 
 @Slf4j
 @RequiredArgsConstructor
 public class VideoServer implements Runnable {
 
+    /**
+     * No mirror bytes (video or the sender's heartbeat) for this long means the phone
+     * is gone. A static screen still sends heartbeats, so this does not trip on a still image.
+     */
+    static final int CLIENT_READ_IDLE_SECONDS = 8;
+
     private final FairPlaySession airPlay;
 
     private Thread thread;
     private Playback airPlayConsumer;
+    private int clientEpoch;
+    private IntSupplier currentEpoch = () -> 0;
     private volatile Channel serverChannel;
 
     @Getter
     private int port;
 
-    public void start(Playback airPlayConsumer) throws InterruptedException {
+    public void start(Playback airPlayConsumer, int epoch, IntSupplier currentEpoch) throws InterruptedException {
+        this.clientEpoch = epoch;
+        this.currentEpoch = currentEpoch == null ? () -> epoch : currentEpoch;
         this.airPlayConsumer = airPlayConsumer;
         thread = new Thread(this);
         thread.start();
@@ -69,8 +82,11 @@ public class VideoServer implements Runnable {
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         public void initChannel(final SocketChannel ch) {
+                            ch.pipeline().addLast("videoIdle",
+                                    new IdleStateHandler(CLIENT_READ_IDLE_SECONDS, 0, 0, TimeUnit.SECONDS));
                             ch.pipeline().addLast("videoDecoder", new VideoDecoder());
-                            ch.pipeline().addLast("videoHandler", new VideoHandler(airPlay, airPlayConsumer));
+                            ch.pipeline().addLast("videoHandler",
+                                    new VideoHandler(airPlay, airPlayConsumer, clientEpoch, currentEpoch));
                         }
                     })
                     .childOption(ChannelOption.TCP_NODELAY, true)

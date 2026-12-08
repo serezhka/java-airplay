@@ -30,6 +30,10 @@ import org.freedesktop.gstreamer.swing.GstVideoComponent;
 import javax.swing.JFrame;
 import java.awt.Canvas;
 import java.awt.Color;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 public class GstPlayer implements Playback {
@@ -60,6 +64,25 @@ public class GstPlayer implements Playback {
     private final AppSrc aacLcSrc;
 
     private final GstHlsPipeline hls = new GstHlsPipeline();
+    private final PictureHandoff handoff = new PictureHandoff();
+    private final ScheduledExecutorService handoffExec = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "picture-handoff");
+        t.setDaemon(true);
+        return t;
+    });
+    /** Last frame stays up across a video change. Longer than a YouTube item swap, short enough to clear a dead session. */
+    private static final long HLS_HOLD_MS = 3_000;
+    /** Mirror that arrives during HLS waits this long for the next playlist before covering the picture. */
+    private static final long MIRROR_GRACE_MS = 3_000;
+    private ScheduledFuture<?> hlsHoldTask;
+    private ScheduledFuture<?> mirrorGraceTask;
+    private final Object videoLock = new Object();
+    /**
+     * Accept mirror AUs once SETUP has opened the picture. {@code pipeline.isPlaying()}
+     * stays false until the async state change finishes, and the first SPS/IDR
+     * arrives in that window — dropping it leaves a black screen.
+     */
+    private boolean videoAccepting;
     private volatile Playback.Observer observer = Playback.Observer.NONE;
     private volatile double volumeLinear = 1.0;
 
@@ -178,36 +201,125 @@ public class GstPlayer implements Playback {
 
     @Override
     public void onVideoFormat(VideoStreamInfo videoStreamInfo) {
-        // Release HLS before starting the appsrc mirror pipeline (shared GPU/display).
-        hls.stop();
-        // Music ALAC must not keep draining into Pulse alongside mirror AAC-ELD.
-        stopAudioPipelines();
-        // Fresh decoder state — a previous session / mid-GOP drop leaves avdec with
-        // bad refs and paints ghosted / duplicated-looking frames.
-        if (h264Pipeline.isPlaying()) {
-            h264Pipeline.stop();
+        // Keep Music ALAC running. Mirror audio SETUP replaces the codec; stopping
+        // here silences the track and the sender treats the dead audio port as pause.
+        if (handoff.onMirrorFormat() == PictureHandoff.Action.DEFER_MIRROR) {
+            // A playlist change opens mirror for a moment, then the next item.
+            // Decoding stays off-screen so the HLS window is not closed and reopened.
+            armMirrorPipeline(false);
+            rescheduleMirrorGrace();
+            return;
         }
+        cancelHandoffTasks();
+        hls.stop();
+        armMirrorPipeline(true);
+    }
+
+    private void rescheduleMirrorGrace() {
+        cancel(mirrorGraceTask);
+        mirrorGraceTask = handoffExec.schedule(this::mirrorGraceElapsed, MIRROR_GRACE_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void mirrorGraceElapsed() {
+        if (handoff.onMirrorGraceElapsed() == PictureHandoff.Action.COMMIT_MIRROR) {
+            hls.stop();
+            showMirrorWindow();
+        }
+    }
+
+    private void armMirrorPipeline(boolean show) {
+        synchronized (videoLock) {
+            videoAccepting = false;
+            // Fresh decoder state — a previous session / mid-GOP drop leaves avdec with
+            // bad refs and paints ghosted / duplicated-looking frames.
+            if (h264Pipeline.isPlaying()) {
+                h264Pipeline.stop();
+            }
+            if (show) {
+                showMirrorWindowLocked();
+            }
+            h264Pipeline.play();
+            videoAccepting = true;
+        }
+    }
+
+    private void showMirrorWindow() {
+        synchronized (videoLock) {
+            showMirrorWindowLocked();
+            if (!h264Pipeline.isPlaying()) {
+                h264Pipeline.play();
+            }
+            videoAccepting = true;
+        }
+    }
+
+    private void showMirrorWindowLocked() {
         if (window != null) {
             GstFullscreenWindow.show(window);
             GstFullscreenWindow.onEdt(attachWindow);
         }
-        h264Pipeline.play();
+    }
+
+    private void stopMirrorPipeline(boolean hide) {
+        synchronized (videoLock) {
+            videoAccepting = false;
+            if (h264Pipeline.isPlaying()) {
+                h264Pipeline.stop();
+            }
+            if (hide && window != null) {
+                GstFullscreenWindow.hide(window);
+            }
+        }
+    }
+
+    private void holdElapsed() {
+        if (handoff.onHoldElapsed() == PictureHandoff.Action.CLEAR) {
+            hls.stop();
+            stopMirrorPipeline(true);
+        }
+    }
+
+    private void cancelHandoffTasks() {
+        cancel(hlsHoldTask);
+        cancel(mirrorGraceTask);
+        hlsHoldTask = null;
+        mirrorGraceTask = null;
+    }
+
+    private static void cancel(ScheduledFuture<?> task) {
+        if (task != null) {
+            task.cancel(false);
+        }
     }
 
     @Override
     public void onVideo(byte[] bytes) {
-        Buffer buf = new Buffer(bytes.length);
-        buf.map(true).put(bytes);
-        buf.unmap();
-        h264Src.pushBuffer(buf);
+        synchronized (videoLock) {
+            // A leftover mirror socket can still deliver after close; pushing then
+            // lets the sink map the window again and freeze the last frame.
+            if (!videoAccepting || bytes == null || bytes.length == 0) {
+                return;
+            }
+            Buffer buf = new Buffer(bytes.length);
+            buf.map(true).put(bytes);
+            buf.unmap();
+            h264Src.pushBuffer(buf);
+        }
     }
 
     @Override
     public void onVideoSrcDisconnect() {
-        if (window != null) {
-            GstFullscreenWindow.hide(window);
-        }
-        h264Pipeline.stop();
+        cancel(mirrorGraceTask);
+        mirrorGraceTask = null;
+        boolean hide = handoff.onMirrorDisconnected() == PictureHandoff.Action.HIDE_MIRROR;
+        stopMirrorPipeline(hide);
+    }
+
+    @Override
+    public void onPresentationEnded() {
+        cancelHandoffTasks();
+        hls.stop();
+        stopMirrorPipeline(true);
     }
 
     @Override
@@ -219,6 +331,7 @@ public class GstPlayer implements Playback {
         if (audioCompressionType == AudioStreamInfo.CompressionType.ALAC) {
             alacPipeline.play();
         } else if (audioCompressionType == AudioStreamInfo.CompressionType.AAC_ELD) {
+            applyAacEldCaps(audioStreamInfo);
             aacEldPipeline.play();
         } else if (audioCompressionType == AudioStreamInfo.CompressionType.AAC) {
             aacLcPipeline.play();
@@ -255,6 +368,27 @@ public class GstPlayer implements Playback {
         audioCompressionType = null;
     }
 
+    /**
+     * iOS mirror AAC-ELD is 44.1 kHz ({@code f8e85000}) or 48 kHz ({@code f8e65000}).
+     * Decoding 48 kHz frames with the 44.1 kHz config is noise.
+     */
+    private void applyAacEldCaps(AudioStreamInfo info) {
+        AudioStreamInfo.AudioFormat format = info == null ? null : info.getAudioFormat();
+        boolean hz48 = format == AudioStreamInfo.AudioFormat.AAC_ELD_48000_2
+                || format == AudioStreamInfo.AudioFormat.AAC_ELD_48000_1;
+        int rate = hz48 ? 48000 : 44100;
+        String asc = hz48 ? "f8e65000" : "f8e85000";
+        int channels = format == AudioStreamInfo.AudioFormat.AAC_ELD_44100_1
+                || format == AudioStreamInfo.AudioFormat.AAC_ELD_48000_1
+                || format == AudioStreamInfo.AudioFormat.AAC_ELD_16000_1
+                || format == AudioStreamInfo.AudioFormat.AAC_ELD_24000_1 ? 1 : 2;
+        aacEldSrc.setCaps(Caps.fromString(
+                "audio/mpeg,mpegversion=(int)4,channels=(int)" + channels
+                        + ",rate=(int)" + rate
+                        + ",stream-format=raw,codec_data=(buffer)" + asc));
+        log.info("AAC-ELD {} Hz x{}", rate, channels);
+    }
+
     private void stopAudioPipelines() {
         alacPipeline.stop();
         aacEldPipeline.stop();
@@ -268,11 +402,21 @@ public class GstPlayer implements Playback {
 
     @Override
     public void onPlaylist(String playlistUri) {
+        if (handoff.onPlaylist() == PictureHandoff.Action.HIDE_MIRROR) {
+            stopMirrorPipeline(true);
+        }
+        cancelHandoffTasks();
         hls.start(playlistUri, volumeLinear);
     }
 
     @Override
     public void onPlaylistRemoved() {
+        if (handoff.onPlaylistRemoved() == PictureHandoff.Action.HOLD_HLS) {
+            hls.pause();
+            cancel(hlsHoldTask);
+            hlsHoldTask = handoffExec.schedule(this::holdElapsed, HLS_HOLD_MS, TimeUnit.MILLISECONDS);
+            return;
+        }
         hls.stop();
     }
 

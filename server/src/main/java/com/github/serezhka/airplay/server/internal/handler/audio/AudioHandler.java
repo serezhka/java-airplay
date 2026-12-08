@@ -1,6 +1,7 @@
 package com.github.serezhka.airplay.server.internal.handler.audio;
 
 import com.github.serezhka.airplay.protocol.FairPlaySession;
+import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.server.Playback;
 import com.github.serezhka.airplay.server.internal.packet.AudioPacket;
 import io.netty.channel.ChannelHandlerContext;
@@ -21,6 +22,7 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
     private final Playback playback;
     private final LongSupplier clock;
     private final AudioRtpBuffer buffer = new AudioRtpBuffer();
+    private volatile AudioStreamInfo.CompressionType compressionType;
 
     public AudioHandler(FairPlaySession airPlay, Playback playback) {
         this(airPlay::decryptAudio, playback, System::nanoTime);
@@ -34,6 +36,10 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
 
     AudioHandler(FrameDecryptor decryptor, Playback playback) {
         this(decryptor, playback, System::nanoTime);
+    }
+
+    public void compressionType(AudioStreamInfo.CompressionType compressionType) {
+        this.compressionType = compressionType;
     }
 
     public synchronized void reset() {
@@ -87,9 +93,13 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
     private void emit(AudioPacket packet) {
         int seq = packet.getSequenceNumber() & 0xFFFF;
         int size = packet.getEncodedAudioSize();
+        if (size <= 0 || isNoDataMarker(packet.getEncodedAudio(), size)) {
+            return;
+        }
         try {
             decryptor.decrypt(packet.getEncodedAudio(), size);
-            playback.onAudio(packet.getEncodedAudio(), 0, size);
+            int au = auLength(packet.getEncodedAudio(), size, compressionType);
+            playback.onAudio(packet.getEncodedAudio(), 0, au);
         } catch (Exception e) {
             log.warn("Audio decrypt/deliver failed seq={} size={}: {}", seq, size, e.toString());
         }
@@ -101,5 +111,35 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
 
     int missingCount() {
         return buffer.missingCount();
+    }
+
+    /**
+     * AES-CBC audio payloads are padded with zeros to a 16-byte block. ALAC frames
+     * carry their own length; AAC treats the extra zeros as another frame (hiss).
+     */
+    /** Plaintext stand-in some senders emit before the first real AAC-ELD frame. */
+    static boolean isNoDataMarker(byte[] audio, int size) {
+        return audio != null && size == 4
+                && audio[0] == 0x00 && audio[1] == 0x68 && audio[2] == 0x34 && audio[3] == 0x00;
+    }
+
+    static int auLength(byte[] audio, int size, AudioStreamInfo.CompressionType type) {
+        if (audio == null || size <= 0) {
+            return 0;
+        }
+        int limit = Math.min(size, audio.length);
+        if (type != AudioStreamInfo.CompressionType.AAC
+                && type != AudioStreamInfo.CompressionType.AAC_ELD) {
+            return limit;
+        }
+        if (limit < 16 || (limit & 15) != 0) {
+            return limit;
+        }
+        int end = limit;
+        int min = Math.max(1, limit - 15);
+        while (end > min && audio[end - 1] == 0) {
+            end--;
+        }
+        return end;
     }
 }

@@ -55,17 +55,24 @@ final class HlsSessionControl {
      */
     void startMediaPlaylist(Session session, String playlistUri, String playlistBaseUrl,
                             String clientProcName, Double startPositionSeconds, String clientItemUuid) {
-        // Do not tear mirror here. Some senders issue a follow-up /play while leaving the app;
-        // stopping VideoServer on that /play drops mirror video when FCUP never reaches mediadata.
-        // Tear mirror only when HLS actually starts the player.
         var playlistUriLocal = HlsUriRewrite.toLocalUri(playlistUri, playlistBaseUrl, session.getId());
         var remotePlaylistUri = playlistUri.split("\\?")[0];
 
         if (remotePlaylistUri.contains("master.m3u8")) {
+            // Arm HLS first so a racing VIDEO TEARDOWN still sees anyHlsLeft and KEEP
+            // presentation (END here kills the reverse channel before mediadata FCUP).
             hlsFcupService.cancelAllMasterPolls();
             var hls = new HlsPlaylistState(remotePlaylistUri, playlistUriLocal, clientItemUuid);
             hls.setPlaybackRate(1);
+            // Hold reverse playing until a frame. A /rate 1 that arrives while the master
+            // FCUP is still in flight must stay on loading; announcing playing here makes
+            // the sender answer later mediadata with 404.
+            hls.awaitPresentation();
             session.setHlsPlaylistState(hls);
+            // Mirror TCP is already gone before mediadata FCUP returns on a healthy cast.
+            // If mirror stays up, the sender answers every mediadata URI with FCUP 404 and
+            // stays on the spinner. Tear after HLS is armed so TEARDOWN keeps presentation.
+            stopMirrorVideoIfRunning(session);
             log.info("SESSION mode=HLS session={} itemUuid={} client={}",
                     session.getId(), hls.getItemUuid(), clientProcName);
             if (startPositionSeconds != null && startPositionSeconds > 0) {
@@ -137,6 +144,11 @@ final class HlsSessionControl {
             if (session.getHlsPlaylistState() != hls) {
                 return;
             }
+            if (!shouldStartPlaybackFallback(hls)) {
+                log.warn("HLS playback fallback skipped — no video mediadata yet session={}",
+                        sessionId);
+                return;
+            }
             hls.markPlaybackStarted();
             log.debug("HLS starting playback (fallback after {}ms): {}",
                     PLAYBACK_START_FALLBACK_MS, hls.getPlaylistUriLocal());
@@ -150,6 +162,14 @@ final class HlsSessionControl {
         if (future != null) {
             future.cancel(false);
         }
+    }
+
+    /**
+     * Fallback must not open the player on a master-only cache: that paints a black window
+     * and the sender keeps spinning while every mediadata FCUP is still 404.
+     */
+    static boolean shouldStartPlaybackFallback(HlsPlaylistState hls) {
+        return hls != null && !hls.isPlaybackStarted() && hls.hasCachedVideoMedia();
     }
 
     /** Follow a scrub's trailing {@code rate=0} so the sender does not stay on pause. */

@@ -9,8 +9,12 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.handler.timeout.IdleState;
+import io.netty.handler.timeout.IdleStateEvent;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+
+import java.util.function.IntSupplier;
 
 @Slf4j
 @RequiredArgsConstructor
@@ -19,6 +23,35 @@ public class VideoHandler extends ChannelInboundHandlerAdapter {
 
     private final FairPlaySession airPlay;
     private final Playback dataConsumer;
+    /** Epoch captured when this socket was accepted. A newer mirror SETUP bumps the current epoch. */
+    private final int epoch;
+    private final IntSupplier currentEpoch;
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        int current = currentEpoch == null ? epoch : currentEpoch.getAsInt();
+        if (current == epoch) {
+            log.info("Mirror video socket closed — hiding picture");
+            try {
+                dataConsumer.onVideoSrcDisconnect();
+            } catch (Exception e) {
+                log.debug("Video disconnect ignored: {}", e.toString());
+            }
+        } else {
+            log.info("Stale mirror video socket closed (epoch {} current {})", epoch, current);
+        }
+        super.channelInactive(ctx);
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        if (evt instanceof IdleStateEvent idle && idle.state() == IdleState.READER_IDLE) {
+            log.info("Mirror video socket idle — sender gone");
+            ctx.close();
+            return;
+        }
+        super.userEventTriggered(ctx, evt);
+    }
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
