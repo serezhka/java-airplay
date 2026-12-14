@@ -10,6 +10,7 @@ import com.github.serezhka.airplay.server.internal.handler.session.Session;
 import com.github.serezhka.airplay.server.internal.handler.session.SessionManager;
 import com.github.serezhka.airplay.server.internal.handler.util.AirPlayVolume;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.FullHttpRequest;
@@ -127,6 +128,48 @@ class ControlHandlerPlaybackWiringTest {
         postHttp("/scrub?position=4.5");
         assertTrue(playback.eventsContainInOrder("seek"));
         assertEquals(4.5, playback.lastSeek(), 1e-6);
+    }
+
+    @Test
+    void httpStopLeavesRunningMirrorVideoUp() throws Exception {
+        sessions.markScreenMirrorSeen();
+        Session session = sessions.getSession(SESSION);
+        session.getVideoServer().start(playback, 1, () -> 1);
+        try {
+            seedHlsStarted();
+            playback.clearEvents();
+            postHttp("/stop");
+            assertTrue(session.getVideoServer().isRunning(),
+                    "/stop must leave the resumed mirror socket accepting");
+            assertFalse(playback.events().contains("videoDisconnect"),
+                    "/stop must not disconnect the picture while mirror video is still up");
+            assertTrue(playback.eventsContainInOrder("playlistRemoved"));
+            assertFalse(playback.events().contains("presentationEnded"));
+        } finally {
+            session.getVideoServer().stop();
+        }
+    }
+
+    @Test
+    void reverseEventCloseLeavesRunningMirrorVideoUp() throws Exception {
+        sessions.markScreenMirrorSeen();
+        Session session = sessions.getSession(SESSION);
+        session.getVideoServer().start(playback, 1, () -> 1);
+        try {
+            seedHlsStarted();
+            ChannelHandlerContext ctx = channel.pipeline().context(ControlHandler.class);
+            session.getReverseContexts().put("event", ctx);
+            playback.clearEvents();
+            channel.close().syncUninterruptibly();
+            assertTrue(session.getVideoServer().isRunning(),
+                    "reverse /event close must leave the resumed mirror socket accepting");
+            assertFalse(playback.events().contains("videoDisconnect"));
+            assertTrue(playback.eventsContainInOrder("playlistRemoved"));
+            assertFalse(playback.events().contains("presentationEnded"));
+        } finally {
+            session.getReverseContexts().remove("event");
+            session.getVideoServer().stop();
+        }
     }
 
     @Test

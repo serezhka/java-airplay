@@ -90,7 +90,8 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 log.info("Reverse event channel closed, stopping HLS session {}", session.getId());
                 hlsSession.stopHlsPlayback(session);
                 if (!anySessionHasHls()) {
-                    stopLeftoverMirrorVideo("reverse event closed");
+                    // A video server still running is the mirror the sender just resumed.
+                    // Stopping it here drops the picture while that session stays up.
                     maybeEndPresentationAfterHlsIdle("reverse event closed");
                 }
             }
@@ -752,9 +753,9 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         var session = resolveSession(request);
         log.info("SESSION mode=STOP path={} session={}", path, session.getId());
         hlsSession.stopHlsPlayback(session);
-        // Failed / aborted HLS often never called stopMirrorVideoIfRunning (no mediadata).
+        // Do not stop a running video server: after the item ends the sender resumes
+        // mirror on that socket. End of presentation still closes leftover sockets.
         if (!anySessionHasHls()) {
-            stopLeftoverMirrorVideo("http " + path);
             maybeEndPresentationAfterHlsIdle("http " + path);
         }
         var response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);

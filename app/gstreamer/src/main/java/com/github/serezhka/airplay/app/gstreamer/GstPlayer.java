@@ -19,6 +19,9 @@ import org.freedesktop.gstreamer.Caps;
 import org.freedesktop.gstreamer.Element;
 import org.freedesktop.gstreamer.Format;
 import org.freedesktop.gstreamer.Gst;
+import org.freedesktop.gstreamer.Pad;
+import org.freedesktop.gstreamer.PadProbeReturn;
+import org.freedesktop.gstreamer.PadProbeType;
 import org.freedesktop.gstreamer.Pipeline;
 import org.freedesktop.gstreamer.Version;
 import org.freedesktop.gstreamer.elements.AppSink;
@@ -30,6 +33,7 @@ import org.freedesktop.gstreamer.swing.GstVideoComponent;
 import javax.swing.JFrame;
 import java.awt.Canvas;
 import java.awt.Color;
+import java.awt.Component;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -54,6 +58,7 @@ public class GstPlayer implements Playback {
     private final Pipeline aacEldPipeline;
     private final Pipeline aacLcPipeline;
     private final JFrame window;
+    private final Component mirrorView;
     private final Runnable attachWindow;
     private final boolean nativeFullscreen;
     private final boolean useD3d11;
@@ -83,6 +88,9 @@ public class GstPlayer implements Playback {
      * arrives in that window — dropping it leaves a black screen.
      */
     private boolean videoAccepting;
+    /** A mirror frame is in the under layer, so raising it does not show black. */
+    private volatile boolean mirrorFrameReady;
+    private int mirrorRevealWaits;
     private volatile Playback.Observer observer = Playback.Observer.NONE;
     private volatile double volumeLinear = 1.0;
 
@@ -95,7 +103,10 @@ public class GstPlayer implements Playback {
     public GstPlayer(int fps) {
         log.info("GStreamer debug log: {}", NativeProcessLog.playerLogFile("gstreamer"));
         hls.setOnEnded(() -> observer.onEnded());
-        hls.setOnPresented(() -> observer.onPresented());
+        hls.setOnPresented(() -> {
+            GstFullscreenWindow.releaseStill();
+            observer.onPresented();
+        });
         hls.setOnSeekDisplayed(() -> observer.onSeekDisplayed());
         useD3d11 = GstVideoSinkFactory.hasD3d11();
         boolean useXimage = GstVideoSinkFactory.hasXimage();
@@ -175,14 +186,24 @@ public class GstPlayer implements Playback {
         Element sink = h264Pipeline.getElementByName("sink");
         if (forceAppsink) {
             window = null;
+            mirrorView = null;
             attachWindow = () -> {
             };
         } else if (useD3d11 || useXimage) {
             Canvas canvas = new Canvas();
             canvas.setBackground(Color.BLACK);
-            window = GstFullscreenWindow.create(canvas);
+            window = GstFullscreenWindow.host();
+            mirrorView = canvas;
             VideoOverlay overlay = VideoOverlay.wrap(sink);
-            attachWindow = () -> overlay.setWindowHandle(Native.getComponentID(canvas));
+            attachWindow = () -> {
+                long hwnd = Native.getComponentID(canvas);
+                // A zero handle makes the sink open its own window beside the stage.
+                if (hwnd != 0) {
+                    overlay.setWindowHandle(hwnd);
+                }
+                GstFullscreenWindow.raiseHold();
+            };
+            watchMirrorFrames(sink);
             h264Pipeline.getBus().setSyncHandler(message -> {
                 if (!VideoOverlay.isPrepareWindowHandleMessage(message)) {
                     return BusSyncReply.PASS;
@@ -193,7 +214,8 @@ public class GstPlayer implements Playback {
         } else {
             GstVideoComponent video = new GstVideoComponent((AppSink) sink);
             video.setBackground(Color.BLACK);
-            window = GstFullscreenWindow.create(video);
+            window = GstFullscreenWindow.host();
+            mirrorView = video;
             attachWindow = () -> {
             };
         }
@@ -204,15 +226,14 @@ public class GstPlayer implements Playback {
         // Keep Music ALAC running. Mirror audio SETUP replaces the codec; stopping
         // here silences the track and the sender treats the dead audio port as pause.
         if (handoff.onMirrorFormat() == PictureHandoff.Action.DEFER_MIRROR) {
-            // A playlist change opens mirror for a moment, then the next item.
-            // Decoding stays off-screen so the HLS window is not closed and reopened.
+            // Decode into the stage, under the held frame. No second window.
             armMirrorPipeline(false);
             rescheduleMirrorGrace();
             return;
         }
         cancelHandoffTasks();
-        hls.stop();
         armMirrorPipeline(true);
+        hls.stop();
     }
 
     private void rescheduleMirrorGrace() {
@@ -221,23 +242,29 @@ public class GstPlayer implements Playback {
     }
 
     private void mirrorGraceElapsed() {
+        if (!mirrorFrameReady && mirrorRevealWaits < 40) {
+            // Keep the held frame until mirror has a picture to cut to.
+            mirrorRevealWaits++;
+            mirrorGraceTask = handoffExec.schedule(this::mirrorGraceElapsed, 50, TimeUnit.MILLISECONDS);
+            return;
+        }
+        mirrorRevealWaits = 0;
         if (handoff.onMirrorGraceElapsed() == PictureHandoff.Action.COMMIT_MIRROR) {
-            hls.stop();
             showMirrorWindow();
+            hls.stop();
         }
     }
 
     private void armMirrorPipeline(boolean show) {
         synchronized (videoLock) {
             videoAccepting = false;
+            mirrorFrameReady = false;
             // Fresh decoder state — a previous session / mid-GOP drop leaves avdec with
             // bad refs and paints ghosted / duplicated-looking frames.
             if (h264Pipeline.isPlaying()) {
                 h264Pipeline.stop();
             }
-            if (show) {
-                showMirrorWindowLocked();
-            }
+            mountMirror(show);
             h264Pipeline.play();
             videoAccepting = true;
         }
@@ -245,7 +272,10 @@ public class GstPlayer implements Playback {
 
     private void showMirrorWindow() {
         synchronized (videoLock) {
-            showMirrorWindowLocked();
+            if (mirrorView != null) {
+                GstFullscreenWindow.cutTo(mirrorView);
+                GstFullscreenWindow.onEdt(attachWindow);
+            }
             if (!h264Pipeline.isPlaying()) {
                 h264Pipeline.play();
             }
@@ -253,11 +283,28 @@ public class GstPlayer implements Playback {
         }
     }
 
-    private void showMirrorWindowLocked() {
-        if (window != null) {
-            GstFullscreenWindow.show(window);
-            GstFullscreenWindow.onEdt(attachWindow);
+    /** Mount the mirror canvas before PLAYING so the sink inherits the stage window. */
+    private void mountMirror(boolean front) {
+        if (mirrorView == null) {
+            return;
         }
+        if (front) {
+            GstFullscreenWindow.placeFront(mirrorView);
+        } else {
+            GstFullscreenWindow.placeUnder(mirrorView);
+        }
+        GstFullscreenWindow.onEdt(attachWindow);
+    }
+
+    private void watchMirrorFrames(Element sink) {
+        Pad pad = sink == null ? null : sink.getStaticPad("sink");
+        if (pad == null) {
+            return;
+        }
+        pad.addProbe(PadProbeType.BUFFER, (probed, info) -> {
+            mirrorFrameReady = true;
+            return PadProbeReturn.OK;
+        });
     }
 
     private void stopMirrorPipeline(boolean hide) {
@@ -311,8 +358,14 @@ public class GstPlayer implements Playback {
     public void onVideoSrcDisconnect() {
         cancel(mirrorGraceTask);
         mirrorGraceTask = null;
-        boolean hide = handoff.onMirrorDisconnected() == PictureHandoff.Action.HIDE_MIRROR;
-        stopMirrorPipeline(hide);
+        // The mirror socket closes when a stream replaces it. Hiding the stage
+        // uncovers the desktop until the next picture. Keep the last frame;
+        // the stage closes only when the presentation ends.
+        boolean wasShown = handoff.onMirrorDisconnected() == PictureHandoff.Action.HIDE_MIRROR;
+        if (wasShown) {
+            GstFullscreenWindow.holdStill();
+        }
+        stopMirrorPipeline(false);
     }
 
     @Override
@@ -403,7 +456,8 @@ public class GstPlayer implements Playback {
     @Override
     public void onPlaylist(String playlistUri) {
         if (handoff.onPlaylist() == PictureHandoff.Action.HIDE_MIRROR) {
-            stopMirrorPipeline(true);
+            GstFullscreenWindow.holdStill();
+            stopMirrorPipeline(false);
         }
         cancelHandoffTasks();
         hls.start(playlistUri, volumeLinear);
@@ -412,6 +466,7 @@ public class GstPlayer implements Playback {
     @Override
     public void onPlaylistRemoved() {
         if (handoff.onPlaylistRemoved() == PictureHandoff.Action.HOLD_HLS) {
+            GstFullscreenWindow.holdStill();
             hls.pause();
             cancel(hlsHoldTask);
             hlsHoldTask = handoffExec.schedule(this::holdElapsed, HLS_HOLD_MS, TimeUnit.MILLISECONDS);

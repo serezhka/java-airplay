@@ -21,7 +21,7 @@ import org.freedesktop.gstreamer.event.SeekFlags;
 import org.freedesktop.gstreamer.event.SeekType;
 import org.freedesktop.gstreamer.interfaces.VideoOverlay;
 
-import javax.swing.JFrame;
+import java.awt.Canvas;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -74,7 +74,8 @@ public final class GstHlsPipeline {
     private final AtomicBoolean presented = new AtomicBoolean();
     private Pipeline pipeline;
     private Element videoSink;
-    private JFrame window;
+    private Canvas hlsCanvas;
+    private VideoOverlay hlsOverlay;
     private String uri;
     private volatile Double pendingSeekSeconds;
     private final AtomicInteger seekAttempts = new AtomicInteger();
@@ -183,19 +184,18 @@ public final class GstHlsPipeline {
         log.info("HLS pipeline using playbin3 headless={}", headless);
 
         if (!headless && display != null && display.overlay() && display.canvas() != null) {
-            window = GstFullscreenWindow.create(display.canvas());
-            GstFullscreenWindow.show(window);
+            hlsCanvas = display.canvas();
             Element overlaySink = GstVideoSinkFactory.overlayTarget(videoSink, "hls-sink");
-            VideoOverlay overlay = VideoOverlay.wrap(overlaySink);
-            long hwnd = Native.getComponentID(display.canvas());
+            hlsOverlay = VideoOverlay.wrap(overlaySink);
             pipeline.getBus().setSyncHandler(message -> {
                 if (!VideoOverlay.isPrepareWindowHandleMessage(message)) {
                     return BusSyncReply.PASS;
                 }
                 // Never invokeAndWait(EDT) from a GST sync handler — deadlocks d3d11 on Windows.
-                overlay.setWindowHandle(hwnd);
+                bindHlsOverlay();
                 return BusSyncReply.DROP;
             });
+            presentHlsWindow();
         }
 
         pipelineBuilds++;
@@ -287,11 +287,9 @@ public final class GstHlsPipeline {
         Pipeline orphan = pipeline;
         pipeline = null;
         videoSink = null;
-        JFrame closingWindow = window;
-        window = null;
-        if (closingWindow != null) {
-            GstFullscreenWindow.hide(closingWindow);
-        }
+        // Leave the shared frame up. The next stream or mirror replaces the child.
+        hlsCanvas = null;
+        hlsOverlay = null;
         if (orphan == null) {
             return;
         }
@@ -476,6 +474,7 @@ public final class GstHlsPipeline {
         // Old item's PTS must not meet the new item's clock (QoS then drops every frame).
         ignoreBusUntilNanos = System.nanoTime() + 1_500_000_000L;
         uriRetargets++;
+        presentHlsWindow();
         log.info("HLS retarget uri={} (same window)", playlistUri);
         try {
             pipeline.setState(State.READY);
@@ -493,6 +492,27 @@ public final class GstHlsPipeline {
             uri = playlistUri;
             buildPipeline();
         }
+    }
+
+    /** Put the stream canvas back into the shared frame and rebind the overlay. */
+    private void presentHlsWindow() {
+        if (hlsCanvas == null) {
+            return;
+        }
+        GstFullscreenWindow.placeFront(hlsCanvas);
+        bindHlsOverlay();
+    }
+
+    private void bindHlsOverlay() {
+        if (hlsOverlay == null || hlsCanvas == null) {
+            return;
+        }
+        long hwnd = Native.getComponentID(hlsCanvas);
+        if (hwnd != 0) {
+            hlsOverlay.setWindowHandle(hwnd);
+        }
+        // The sink raises its own window as it maps. Put the held frame back above it.
+        GstFullscreenWindow.raiseHold();
     }
 
     /** Drop the reset guard only after the playbin clock is actually near zero. */
