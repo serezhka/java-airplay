@@ -141,6 +141,7 @@ final class MseMediaServer implements AutoCloseable {
     private volatile long scrubHoldUntilNanos;
 
     private volatile Runnable onEnded = () -> {};
+    private volatile Runnable onPresented = () -> {};
 
     void start(Path assetDir) throws InterruptedException, IOException {
         loadAssets(assetDir);
@@ -511,6 +512,10 @@ final class MseMediaServer implements AutoCloseable {
 
     void setOnEnded(Runnable onEnded) {
         this.onEnded = onEnded == null ? () -> {} : onEnded;
+    }
+
+    void setOnPresented(Runnable onPresented) {
+        this.onPresented = onPresented == null ? () -> {} : onPresented;
     }
 
 
@@ -1071,6 +1076,10 @@ final class MseMediaServer implements AutoCloseable {
             pageReady.countDown();
             log.info("MSE page ready");
             resyncPresentationToControlClients();
+            return;
+        }
+        if (payload.contains("\"event\":\"presented\"")) {
+            onPresented.run();
             return;
         }
         if (payload.contains("\"event\":\"ended\"")) {

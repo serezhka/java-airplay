@@ -89,6 +89,13 @@ class MsePlaywrightChromeTest {
             assertTrue(pcm.longValue() > 1000, "pcm queued=" + pcm);
             assertTrue(frames.longValue() > 0, "aac frames=" + frames);
 
+            page.waitForFunction("() => document.getElementById('player').videoWidth > 0", null,
+                    new Page.WaitForFunctionOptions().setTimeout(10_000));
+            server.stopMirror();
+            page.waitForFunction("() => window.__mse.holdVisible() === true", null,
+                    new Page.WaitForFunctionOptions().setTimeout(5_000));
+            assertEquals(Boolean.TRUE, page.evaluate("() => window.__mse.holdVisible()"));
+
             browser.close();
         }
     }

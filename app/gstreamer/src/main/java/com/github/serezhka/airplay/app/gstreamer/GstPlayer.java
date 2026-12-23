@@ -225,6 +225,8 @@ public class GstPlayer implements Playback {
     public void onVideoFormat(VideoStreamInfo videoStreamInfo) {
         // Keep Music ALAC running. Mirror audio SETUP replaces the codec; stopping
         // here silences the track and the sender treats the dead audio port as pause.
+        cancel(hlsHoldTask);
+        hlsHoldTask = null;
         if (handoff.onMirrorFormat() == PictureHandoff.Action.DEFER_MIRROR) {
             // Decode into the stage, under the held frame. No second window.
             armMirrorPipeline(false);
@@ -320,10 +322,17 @@ public class GstPlayer implements Playback {
     }
 
     private void holdElapsed() {
-        if (handoff.onHoldElapsed() == PictureHandoff.Action.CLEAR) {
-            hls.stop();
-            stopMirrorPipeline(true);
+        if (handoff.onHoldElapsed() != PictureHandoff.Action.CLEAR) {
+            return;
         }
+        hls.stop();
+        synchronized (videoLock) {
+            // The next mirror can start while this hold is finishing. Do not stop it.
+            if (h264Pipeline.isPlaying()) {
+                return;
+            }
+        }
+        stopMirrorPipeline(true);
     }
 
     private void cancelHandoffTasks() {

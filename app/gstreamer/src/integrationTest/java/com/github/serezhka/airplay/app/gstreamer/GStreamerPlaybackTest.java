@@ -39,7 +39,7 @@ class GStreamerPlaybackTest {
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void playsMirrorH264() throws Exception {
         GstPlayer player = new GstPlayer();
         if (!forceAppsink()) {
@@ -62,7 +62,7 @@ class GStreamerPlaybackTest {
         try {
             for (int i = 0; i < 2; i++) {
                 player.onVideoFormat(new VideoStreamInfo("reconnect-" + i));
-                PlaybackFixture.playVideo(player, 30);
+                PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
                 assertTrue(player.isVideoPipelinePlaying(), "pipeline dead on reconnect pass " + i);
                 player.onVideoSrcDisconnect();
                 assertFalse(player.isVideoPipelinePlaying(), "pipeline still playing after disconnect " + i);
@@ -84,7 +84,7 @@ class GStreamerPlaybackTest {
 
             Thread video = new Thread(() -> {
                 try {
-                    PlaybackFixture.playVideo(player, 40);
+                    PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -107,19 +107,19 @@ class GStreamerPlaybackTest {
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void audioOnlyThenDisconnect() throws Exception {
         PlaybackLifecycleHarness.audioOnlyThenDisconnect(probe(new GstPlayer()));
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void alacOnlyThenDisconnect() throws Exception {
         PlaybackLifecycleHarness.alacOnlyThenDisconnect(probe(new GstPlayer()));
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void aacEldOnlyThenDisconnect() throws Exception {
         PlaybackLifecycleHarness.aacEldOnlyThenDisconnect(probe(new GstPlayer()));
     }
@@ -137,13 +137,13 @@ class GStreamerPlaybackTest {
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void idempotentDoubleDisconnect() throws Exception {
         PlaybackLifecycleHarness.idempotentDoubleDisconnect(probe(new GstPlayer()));
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void hlsVolumeStopMidPlayThenMirror() throws Exception {
         Path hlsDir = Files.createTempDirectory("airplay-gst-hls-vol-");
         PlaybackLifecycleHarness.hlsVolumeStopMidPlayThenMirror(
@@ -151,7 +151,7 @@ class GStreamerPlaybackTest {
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void mirrorTearsActiveHls() throws Exception {
         Path hlsDir = Files.createTempDirectory("airplay-gst-hls-tear-");
         PlaybackLifecycleHarness.mirrorTearsActiveHls(
@@ -159,7 +159,7 @@ class GStreamerPlaybackTest {
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void hlsPauseResumeSeekThenBackToMirror() throws Exception {
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
         System.setProperty("airplay.gst.hls.headless", "true");
@@ -179,7 +179,7 @@ class GStreamerPlaybackTest {
 
         try {
             player.onVideoFormat(new VideoStreamInfo("pre-hls"));
-            PlaybackFixture.playVideo(player, 20);
+            PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(player.isVideoPipelinePlaying());
             player.onVideoSrcDisconnect();
 
@@ -192,14 +192,16 @@ class GStreamerPlaybackTest {
 
             boolean presented = presentedLatch.await(20, TimeUnit.SECONDS);
             PlaybackFixture.awaitTrue(player::isHlsActive, 15_000, "HLS never became active");
-            PlaybackFixture.awaitPosition(() -> player.info().position(), 0.3, 20_000);
-            assertTrue(presented || player.info().position() >= 0.3,
-                    "onPresented never fired and clock did not advance");
+            PlaybackFixture.awaitPosition(() -> player.info().position(), 3.0, 25_000);
+            assertTrue(presented, "HLS never showed a picture");
+            assertTrue(player.info().position() >= 3.0, "HLS clock did not advance");
 
             double beforePause = player.info().position();
-            assumeTrue(beforePause < 10.0, "clock already near EOS before pause; fixture too short?");
+            assertTrue(presented, "HLS never showed a picture");
+            assertTrue(beforePause >= 3.0 && beforePause < 10.0,
+                    "clock must be mid-item before pause, got " + beforePause);
             player.onPause();
-            Thread.sleep(700);
+            Thread.sleep(2_000);
             double duringPause = player.info().position();
             assertTrue(Math.abs(duringPause - beforePause) < 0.5,
                     "position should hold while paused: " + beforePause + " -> " + duringPause);
@@ -215,7 +217,7 @@ class GStreamerPlaybackTest {
             Thread.sleep(300);
 
             player.onVideoFormat(new VideoStreamInfo("post-hls"));
-            PlaybackFixture.playVideo(player, 20);
+            PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(player.isVideoPipelinePlaying(), "mirror did not restart after HLS");
         } finally {
             player.onPlaylistRemoved();

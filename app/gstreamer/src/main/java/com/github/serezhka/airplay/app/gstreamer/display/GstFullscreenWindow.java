@@ -59,11 +59,17 @@ public final class GstFullscreenWindow {
 
     /** Draw under the current picture. Does not raise, hide, or re-enter fullscreen. */
     public static void placeUnder(Component content) {
+        if (headless()) {
+            return;
+        }
         onEdt(() -> mount(content, LAYER_UNDER));
     }
 
     /** Draw as the visible picture. A hold, if up, stays above it. */
     public static void placeFront(Component content) {
+        if (headless()) {
+            return;
+        }
         onEdt(() -> {
             mount(content, LAYER_FRONT);
             lowerOthers(content);
@@ -75,6 +81,9 @@ public final class GstFullscreenWindow {
      * One EDT pass so the desktop is never exposed between the two pictures.
      */
     public static void cutTo(Component content) {
+        if (headless()) {
+            return;
+        }
         onEdt(() -> {
             mount(content, LAYER_FRONT);
             lowerOthers(content);
@@ -87,6 +96,9 @@ public final class GstFullscreenWindow {
 
     /** Cover the frame with the pixels already on screen. */
     public static void holdStill() {
+        if (headless()) {
+            return;
+        }
         onEdt(() -> {
             JFrame window = host();
             if (!window.isShowing()) {
@@ -113,6 +125,9 @@ public final class GstFullscreenWindow {
     }
 
     public static void releaseStill() {
+        if (headless()) {
+            return;
+        }
         onEdt(() -> {
             if (still != null) {
                 still.setVisible(false);
@@ -128,6 +143,9 @@ public final class GstFullscreenWindow {
     }
 
     public static void hide(JFrame window) {
+        if (headless()) {
+            return;
+        }
         onEdt(() -> {
             if (host == null) {
                 return;
@@ -141,6 +159,10 @@ public final class GstFullscreenWindow {
             host.setVisible(false);
             host.toBack();
         });
+    }
+
+    private static boolean headless() {
+        return GraphicsEnvironment.isHeadless();
     }
 
     public static void onEdt(Runnable action) {

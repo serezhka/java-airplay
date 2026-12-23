@@ -19,6 +19,15 @@
       background: #000;
     }
     video.idle { visibility: hidden; }
+    #hold {
+      position: absolute; inset: 0;
+      width: 100%; height: 100%;
+      object-fit: contain;
+      background: #000;
+      display: none;
+      z-index: 1;
+    }
+    #hold.show { display: block; }
     /* Shown from cast start until the first decoded frame — pairing/SETUP stays non-blocking. */
     #loader {
       position: absolute; inset: 0;
@@ -53,6 +62,7 @@
 <body>
 <div id="stage">
   <video id="player" autoplay playsinline></video>
+  <canvas id="hold" aria-hidden="true"></canvas>
   <div id="loader" class="hidden" aria-live="polite">
     <div class="gear" aria-hidden="true"></div>
     <div class="loader-label">Starting…</div>
@@ -61,6 +71,7 @@
 <script>
 (function () {
   const video = document.getElementById('player');
+  const hold = document.getElementById('hold');
   const loader = document.getElementById('loader');
   let hls = null;
   let jmuxer = null;
@@ -118,9 +129,28 @@
   }
 
   function noteFirstFrame() {
+    if (video.videoWidth > 0) clearHold();
     if (!awaitingFirstFrame) return;
     if (mode !== 'mirror' && mode !== 'hls') return;
     hideLoader();
+    emit({ event: 'presented', mode: mode });
+  }
+
+  /** Keep the last decoded frame on screen across a mirror/HLS switch. */
+  function captureHold() {
+    try {
+      if (video.videoWidth > 0 && video.readyState >= 2) {
+        hold.width = video.videoWidth;
+        hold.height = video.videoHeight;
+        hold.getContext('2d').drawImage(video, 0, 0, hold.width, hold.height);
+        hold.classList.add('show');
+        video.classList.remove('idle');
+      }
+    } catch (e) {}
+  }
+
+  function clearHold() {
+    hold.classList.remove('show');
   }
 
   function armLoaderFallback() {
@@ -145,7 +175,8 @@
     hasJmuxer: function () { return !!jmuxer; },
     hasHls: function () { return !!hls; },
     videoReadyState: function () { return video.readyState; },
-    loaderVisible: function () { return !loader.classList.contains('hidden'); }
+    loaderVisible: function () { return !loader.classList.contains('hidden'); },
+    holdVisible: function () { return hold.classList.contains('show'); }
   };
 
   function emit(obj) {
@@ -472,7 +503,14 @@
     stopAacAudio();
   }
 
+  function releaseForSwitch() {
+    captureHold();
+    stopHls(hlsEpoch);
+    stopMirror();
+  }
+
   function stopAll() {
+    clearHold();
     stopHls(hlsEpoch);
     stopMirror();
     mode = 'idle';
@@ -589,7 +627,7 @@
       }
       return;
     }
-    stopAll();
+    releaseForSwitch();
     mode = 'mirror';
     mirrorWsUrl = wsUrl;
     mirrorEpoch = ep;
@@ -620,7 +658,7 @@
   }
 
   function startHls(url, epoch) {
-    stopAll();
+    releaseForSwitch();
     hlsEpoch = epoch != null ? Number(epoch) : (hlsEpoch + 1);
     mode = 'hls';
     mirrorWsUrl = null;
@@ -668,9 +706,12 @@
     var cmd = msg.cmd;
     if (cmd === 'startMirror') startMirror(msg.wsUrl, msg.audioWsUrl, msg.fps, msg.epoch);
     else if (cmd === 'stopMirror') {
+      captureHold();
       stopMirror();
       mode = 'idle';
-      video.classList.add('idle');
+      if (!hold.classList.contains('show')) {
+        video.classList.add('idle');
+      }
       hideLoader();
     }
     else if (cmd === 'configureAac') configureAac(msg);
@@ -680,10 +721,15 @@
       ensureAudioGraph(Number(msg.sampleRate) || 44100, Number(msg.channels) || 2);
     } else if (cmd === 'startHls') startHls(msg.url, msg.epoch);
     else if (cmd === 'stopHls') {
+      if (msg.epoch == null || msg.epoch === hlsEpoch) {
+        captureHold();
+      }
       stopHls(msg.epoch);
       if (msg.epoch == null || msg.epoch === hlsEpoch) {
         mode = 'idle';
-        video.classList.add('idle');
+        if (!hold.classList.contains('show')) {
+          video.classList.add('idle');
+        }
         hideLoader();
       }
     } else if (cmd === 'stopAll') stopAll();

@@ -73,11 +73,10 @@ sequenceDiagram
 
 | Step | Approx. real time | How the test does it |
 |------|-------------------|----------------------|
-| Mirror watch | ~2 s | 60× `onVideo` @ 33 ms |
-| Short mirror burst | ~0.7–1.3 s | 20–40 frames @ 33 ms |
-| AAC-LC burst | ~0.8 s | ADTS chunks @ 20 ms |
-| Pause hold | ~0.7 s | `Thread.sleep` after `onPause` |
-| HLS latch | up to ~20–25 s | wait for `position ≥ 0.3` |
+| Mirror watch | ~4 s | `WATCH_FRAMES` whole NALs @ 33 ms, fixture looped |
+| AAC / ALAC / AAC-ELD | ~4 s | fixture looped at the codec frame pace |
+| Pause hold | ~2 s | `Thread.sleep` after `onPause` |
+| HLS watch | up to ~25 s | wait until `position ≥ 3` |
 
 CI-only knobs (not release `application.properties`): `airplay.*.hls.headless`,
 `airplay.gst.appsink`, xvfb / Pulse null sink on the runner.

@@ -93,6 +93,7 @@ public class MsePlayer implements Playback, AutoCloseable {
             media = new MseMediaServer();
             media.start(assets);
             media.setOnEnded(() -> observer.onEnded());
+            media.setOnPresented(() -> observer.onPresented());
             chromium = new ChromiumHost(media.pageUrl());
             browserAvailable = chromium.browserAvailable();
             if (!browserAvailable) {
@@ -463,6 +464,7 @@ public class MsePlayer implements Playback, AutoCloseable {
     public void setObserver(Observer observer) {
         this.observer = observer == null ? Observer.NONE : observer;
         media.setOnEnded(() -> this.observer.onEnded());
+        media.setOnPresented(() -> this.observer.onPresented());
     }
 
     boolean isMirrorActive() {
