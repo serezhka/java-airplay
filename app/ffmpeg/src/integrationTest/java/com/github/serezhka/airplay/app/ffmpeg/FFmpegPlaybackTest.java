@@ -154,7 +154,6 @@ class FFmpegPlaybackTest {
     @Timeout(180)
     void hlsPauseResumeSeekThenBackToMirror() throws Exception {
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
-        System.setProperty("airplay.ffmpeg.hls.headless", "true");
         Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-");
         FFmpegPlayer player = new FFmpegPlayer();
         CountDownLatch presentedLatch = new CountDownLatch(1);
@@ -214,7 +213,6 @@ class FFmpegPlaybackTest {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
             player.onPresentationEnded();
-            System.clearProperty("airplay.ffmpeg.hls.headless");
             PlaybackLifecycleHarness.deleteQuietly(hlsDir);
         }
     }

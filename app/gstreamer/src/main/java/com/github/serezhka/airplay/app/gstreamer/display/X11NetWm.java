@@ -18,6 +18,9 @@ final class X11NetWm {
     private static final int STATE_ADD = 1;
 
     static void setFullscreen(Window window, boolean on) {
+        if (window == null || !window.isDisplayable()) {
+            return;
+        }
         long xid = Native.getComponentID(window);
         if (xid == 0) {
             return;
@@ -60,6 +63,9 @@ final class X11NetWm {
 
     /** Keep a covering child above a video window the sink has just raised. */
     static void raise(java.awt.Component component) {
+        if (component == null || !component.isDisplayable()) {
+            return;
+        }
         long xid = Native.getComponentID(component);
         if (xid == 0) {
             return;

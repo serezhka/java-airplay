@@ -298,6 +298,9 @@ public final class GstFullscreenWindow {
     }
 
     private static void leaveFullscreen() {
+        if (host == null || !host.isDisplayable()) {
+            return;
+        }
         String os = System.getProperty("os.name", "");
         if (os.toLowerCase().contains("linux")) {
             X11NetWm.setFullscreen(host, false);

@@ -161,7 +161,6 @@ public final class PlaybackLifecycleHarness {
     public static void hlsVolumeStopMidPlayThenMirror(Probe probe, Path hlsDir, String headlessProperty)
             throws Exception {
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
-        System.setProperty(headlessProperty, "true");
         Playback player = probe.player();
         CountDownLatch presentedLatch = new CountDownLatch(1);
         player.setObserver(new Playback.Observer() {
@@ -206,7 +205,6 @@ public final class PlaybackLifecycleHarness {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
             player.onPresentationEnded();
-            System.clearProperty(headlessProperty);
             deleteQuietly(hlsDir);
         }
     }
@@ -218,7 +216,6 @@ public final class PlaybackLifecycleHarness {
     public static void mirrorTearsActiveHls(Probe probe, Path hlsDir, String headlessProperty)
             throws Exception {
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
-        System.setProperty(headlessProperty, "true");
         Playback player = probe.player();
         try {
             PlaybackFixture.HlsFixture hls = PlaybackFixture.generateHlsPlaylist(hlsDir, 12);
@@ -237,7 +234,6 @@ public final class PlaybackLifecycleHarness {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
             player.onPresentationEnded();
-            System.clearProperty(headlessProperty);
             deleteQuietly(hlsDir);
         }
     }

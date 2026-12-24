@@ -36,7 +36,7 @@ class MsePlaybackTest {
     @BeforeAll
     static void ciDefaults() {
         System.setProperty("airplay.mse.headless",
-                System.getProperty("airplay.mse.headless", "true"));
+                System.getProperty("airplay.mse.headless", "false"));
         System.setProperty("airplay.mse.allow-file-hls",
                 System.getProperty("airplay.mse.allow-file-hls", "true"));
     }
