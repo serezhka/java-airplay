@@ -63,6 +63,22 @@ public final class PlaybackFixture {
         return resourceBytes("/fixtures/audio/sine-44100-aac-lc.adts");
     }
 
+    /** Complete ADTS frames from {@link #aacLcAdts()}. Players decode one AU at a time. */
+    public static List<byte[]> aacLcAdtsFrames() {
+        return splitAdtsFrames(aacLcAdts());
+    }
+
+    /** AAC-LC access units with the ADTS header stripped (raw AAC for ASC decoders). */
+    public static List<byte[]> aacLcRawFrames() {
+        List<byte[]> adts = aacLcAdtsFrames();
+        List<byte[]> raw = new ArrayList<>(adts.size());
+        for (byte[] frame : adts) {
+            int header = adtsHeaderLength(frame);
+            raw.add(Arrays.copyOfRange(frame, header, frame.length));
+        }
+        return raw;
+    }
+
     /**
      * Length-prefixed ({@code u32 BE} + payload) raw ALAC frames
      * ({@code fixtures/audio/sine-44100-alac.lp}).
@@ -156,23 +172,14 @@ public final class PlaybackFixture {
         return type >= 1 && type <= 5;
     }
 
-    /** Push ADTS frames in ~20 ms chunks, looping until the watch length. */
+    /** Push complete AAC-LC ADTS frames (~23 ms), looping only if the fixture is shorter than the watch. */
     public static void playAacLc(Playback player) throws InterruptedException {
-        long deadline = watchDeadline();
-        do {
-            byte[] audio = aacLcAdts();
-            int chunk = Math.min(256, Math.max(64, audio.length / 40));
-            for (int offset = 0; offset < audio.length; offset += chunk) {
-                int length = Math.min(chunk, audio.length - offset);
-                player.onAudio(audio, offset, length);
-                Thread.sleep(20);
-            }
-        } while (System.nanoTime() < deadline);
+        playRawAudioFrames(player, aacLcAdtsFrames(), 23);
     }
 
     /** Push raw ALAC AUs (~frame duration at 44.1 kHz / 4096), looping until the watch length. */
     public static void playAlac(Playback player) throws InterruptedException {
-        playRawAudioFrames(player, alacFrames(), 90);
+        playRawAudioFrames(player, alacFrames(), 93);
     }
 
     /** Push raw AAC-ELD AUs (~frame duration at 44.1 kHz / 480), looping until the watch length. */
@@ -193,6 +200,37 @@ public final class PlaybackFixture {
 
     private static long watchDeadline() {
         return System.nanoTime() + TimeUnit.SECONDS.toNanos(WATCH_SECONDS);
+    }
+
+    static List<byte[]> splitAdtsFrames(byte[] data) {
+        List<byte[]> frames = new ArrayList<>();
+        int i = 0;
+        while (i + 7 <= data.length) {
+            if ((data[i] & 0xFF) != 0xFF || (data[i + 1] & 0xF0) != 0xF0) {
+                throw new IllegalStateException("ADTS sync lost at " + i);
+            }
+            int header = adtsHeaderLength(data, i);
+            int frameLen = ((data[i + 3] & 0x03) << 11)
+                    | ((data[i + 4] & 0xFF) << 3)
+                    | ((data[i + 5] & 0xE0) >> 5);
+            if (frameLen < header || i + frameLen > data.length) {
+                throw new IllegalStateException("Corrupt ADTS frame at " + i + " len=" + frameLen);
+            }
+            frames.add(Arrays.copyOfRange(data, i, i + frameLen));
+            i += frameLen;
+        }
+        if (frames.isEmpty()) {
+            throw new IllegalStateException("Empty ADTS fixture");
+        }
+        return frames;
+    }
+
+    static int adtsHeaderLength(byte[] frame) {
+        return adtsHeaderLength(frame, 0);
+    }
+
+    private static int adtsHeaderLength(byte[] data, int offset) {
+        return (data[offset + 1] & 0x01) == 1 ? 7 : 9;
     }
 
     private static List<byte[]> lengthPrefixedFrames(String path) {

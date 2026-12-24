@@ -74,7 +74,7 @@ sequenceDiagram
 | Step | Approx. real time | How the test does it |
 |------|-------------------|----------------------|
 | Mirror watch | ~4 s | `WATCH_FRAMES` whole NALs @ 33 ms, fixture looped |
-| AAC / ALAC / AAC-ELD | ~4 s | fixture looped at the codec frame pace |
+| AAC / ALAC / AAC-ELD | ~4 s | complete AUs from a ~5 s 440 Hz fixture |
 | Pause hold | ~2 s | `Thread.sleep` after `onPause` |
 | HLS watch | up to ~25 s | wait until `position ≥ 3` |
 

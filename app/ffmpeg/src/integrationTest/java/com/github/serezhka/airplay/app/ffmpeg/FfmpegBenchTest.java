@@ -17,6 +17,12 @@ class FfmpegBenchTest {
     void fiveMinutePlayerBench() throws Exception {
         assumeTrue(PlaybackBench.onPath("ffplay"), "ffplay not on PATH");
         FFmpegPlayer player = new FFmpegPlayer(30);
-        PlaybackBench.run("ffmpeg", player, player::videoProcessPid);
+        try {
+            PlaybackBench.run("ffmpeg", player, player::videoProcessPid);
+        } finally {
+            player.onAudioSrcDisconnect();
+            player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
+        }
     }
 }

@@ -339,8 +339,11 @@
     }
     var nbytes = fdkModule._fdk_decode(inPtr, inBytes.length, fdkOutPtr, fdkOutCap / 2);
     fdkModule._free(inPtr);
-    if (nbytes <= 0) {
-      if (nbytes !== 0) log('fdk_decode err ' + nbytes);
+    // The WASM wrapper returns fdk error codes as positive ints (5, 8204, 16386, …).
+    // Those are not PCM byte counts — playing them as samples is crackle.
+    var expect = fdkModule._fdk_frame_samples() * fdkModule._fdk_channels() * 2;
+    if (nbytes !== expect) {
+      if (nbytes !== 0) log('fdk_decode drop ' + nbytes + ' expect ' + expect);
       return;
     }
     var samples = nbytes / 2;

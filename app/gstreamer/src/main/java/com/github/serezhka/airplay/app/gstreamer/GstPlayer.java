@@ -263,9 +263,7 @@ public class GstPlayer implements Playback {
             mirrorFrameReady = false;
             // Fresh decoder state — a previous session / mid-GOP drop leaves avdec with
             // bad refs and paints ghosted / duplicated-looking frames.
-            if (h264Pipeline.isPlaying()) {
-                h264Pipeline.stop();
-            }
+            h264Pipeline.stop();
             mountMirror(show);
             h264Pipeline.play();
             videoAccepting = true;
@@ -278,9 +276,7 @@ public class GstPlayer implements Playback {
                 GstFullscreenWindow.cutTo(mirrorView);
                 GstFullscreenWindow.onEdt(attachWindow);
             }
-            if (!h264Pipeline.isPlaying()) {
-                h264Pipeline.play();
-            }
+            h264Pipeline.play();
             videoAccepting = true;
         }
     }
@@ -312,9 +308,7 @@ public class GstPlayer implements Playback {
     private void stopMirrorPipeline(boolean hide) {
         synchronized (videoLock) {
             videoAccepting = false;
-            if (h264Pipeline.isPlaying()) {
-                h264Pipeline.stop();
-            }
+            h264Pipeline.stop();
             if (hide && window != null) {
                 GstFullscreenWindow.hide(window);
             }
@@ -328,7 +322,9 @@ public class GstPlayer implements Playback {
         hls.stop();
         synchronized (videoLock) {
             // The next mirror can start while this hold is finishing. Do not stop it.
-            if (h264Pipeline.isPlaying()) {
+            // videoAccepting is the Java flag; gst_element_get_state can block forever
+            // if a state change is in flight, and onVideo needs this lock.
+            if (videoAccepting) {
                 return;
             }
         }
@@ -556,7 +552,9 @@ public class GstPlayer implements Playback {
     }
 
     boolean isVideoPipelinePlaying() {
-        return h264Pipeline.isPlaying();
+        synchronized (videoLock) {
+            return videoAccepting;
+        }
     }
 
     boolean isAudioPipelinePlaying() {

@@ -52,6 +52,7 @@ public final class PlaybackLifecycleHarness {
             assertTrue(probe.audioAlive().getAsBoolean(), "audio sink never became alive");
         } finally {
             player.onAudioSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(probe.audioAlive().getAsBoolean(), "audio still alive after disconnect");
     }
@@ -92,6 +93,7 @@ public final class PlaybackLifecycleHarness {
                     "audio sink never alive for " + format.getCompressionType());
         } finally {
             player.onAudioSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(probe.audioAlive().getAsBoolean(), "audio still alive after disconnect");
     }
@@ -120,6 +122,7 @@ public final class PlaybackLifecycleHarness {
         } finally {
             player.onAudioSrcDisconnect();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(probe.audioAlive().getAsBoolean());
         assertFalse(probe.videoAlive().getAsBoolean());
@@ -146,6 +149,7 @@ public final class PlaybackLifecycleHarness {
         player.onVideoSrcDisconnect();
         player.onAudioSrcDisconnect();
         player.onAudioSrcDisconnect();
+        player.onPresentationEnded();
         assertFalse(probe.videoAlive().getAsBoolean());
         assertFalse(probe.audioAlive().getAsBoolean());
     }
@@ -201,6 +205,7 @@ public final class PlaybackLifecycleHarness {
         } finally {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
             System.clearProperty(headlessProperty);
             deleteQuietly(hlsDir);
         }
@@ -231,6 +236,7 @@ public final class PlaybackLifecycleHarness {
         } finally {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
             System.clearProperty(headlessProperty);
             deleteQuietly(hlsDir);
         }

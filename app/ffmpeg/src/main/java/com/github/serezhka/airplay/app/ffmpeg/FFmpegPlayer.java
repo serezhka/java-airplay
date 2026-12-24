@@ -74,7 +74,17 @@ public class FFmpegPlayer implements Playback {
             observer.onPresented();
         });
         hls.setOnSeekDisplayed(() -> observer.onSeekDisplayed());
+        Runtime.getRuntime().addShutdownHook(new Thread(this::shutdownQuietly, "ffmpeg-player-shutdown"));
         log.info("FFmpeg debug log: {}", NativeProcessLog.playerLogFile("ffmpeg"));
+    }
+
+    /** Parked/paused ffplay ignores SIGTERM until CONT; tear children down if the JVM exits. */
+    private void shutdownQuietly() {
+        try {
+            onPresentationEnded();
+        } catch (Throwable ignored) {
+            // JVM is exiting.
+        }
     }
 
     @Override

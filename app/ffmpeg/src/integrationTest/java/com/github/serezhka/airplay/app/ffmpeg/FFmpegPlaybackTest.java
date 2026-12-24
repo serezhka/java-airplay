@@ -38,6 +38,7 @@ class FFmpegPlaybackTest {
             assertTrue(player.isVideoProcessAlive(), "ffplay stopped while receiving H264");
         } finally {
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(player.isVideoProcessAlive(), "ffplay was not stopped after disconnect");
     }
@@ -57,6 +58,7 @@ class FFmpegPlaybackTest {
             }
         } finally {
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
     }
 
@@ -91,6 +93,7 @@ class FFmpegPlaybackTest {
         } finally {
             player.onAudioSrcDisconnect();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(player.isAudioSinkAlive());
     }
@@ -171,6 +174,7 @@ class FFmpegPlaybackTest {
             PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(player.isVideoProcessAlive());
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
 
             // 20s media so pause/seek do not race ENDLIST. Feed the .ts — same
             // FfmpegHlsPipeline path as a playlist; local m3u8 demux is flaky on some CI ffplays.
@@ -209,6 +213,7 @@ class FFmpegPlaybackTest {
         } finally {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
             System.clearProperty("airplay.ffmpeg.hls.headless");
             PlaybackLifecycleHarness.deleteQuietly(hlsDir);
         }

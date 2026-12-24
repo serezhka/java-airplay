@@ -51,6 +51,7 @@ class GStreamerPlaybackTest {
             assertTrue(player.isVideoPipelinePlaying(), "GStreamer pipeline stopped while receiving H264");
         } finally {
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(player.isVideoPipelinePlaying(), "video pipeline should stop after disconnect");
     }
@@ -69,6 +70,7 @@ class GStreamerPlaybackTest {
             }
         } finally {
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
     }
 
@@ -102,6 +104,7 @@ class GStreamerPlaybackTest {
         } finally {
             player.onAudioSrcDisconnect();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(player.isAudioPipelinePlaying());
     }
@@ -182,6 +185,7 @@ class GStreamerPlaybackTest {
             PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(player.isVideoPipelinePlaying());
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
 
             // Long enough that pause/seek finish before ENDLIST. Feed .ts (same playbin path);
             // local m3u8 demux is flaky for first-picture probes on some Linux runners.
@@ -222,6 +226,7 @@ class GStreamerPlaybackTest {
         } finally {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
             System.clearProperty("airplay.gst.hls.headless");
             PlaybackLifecycleHarness.deleteQuietly(hlsDir);
         }

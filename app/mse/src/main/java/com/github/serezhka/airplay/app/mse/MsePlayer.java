@@ -349,7 +349,25 @@ public class MsePlayer implements Playback, AutoCloseable {
                 && audioCompressionType != AudioStreamInfo.CompressionType.ALAC) {
             return;
         }
+        if (audioCompressionType == AudioStreamInfo.CompressionType.AAC) {
+            int header = adtsHeaderLength(bytes, offset, length);
+            if (header > 0) {
+                media.sendAudioAu(bytes, offset + header, length - header);
+                return;
+            }
+        }
         media.sendAudioAu(bytes, offset, length);
+    }
+
+    /** ADTS sync word: cast/tests may send AAC-LC with headers; fdk RAW wants the AU. */
+    static int adtsHeaderLength(byte[] bytes, int offset, int length) {
+        if (bytes == null || length < 7 || offset < 0 || offset + 7 > bytes.length) {
+            return 0;
+        }
+        if ((bytes[offset] & 0xFF) != 0xFF || (bytes[offset + 1] & 0xF0) != 0xF0) {
+            return 0;
+        }
+        return (bytes[offset + 1] & 0x01) == 1 ? 7 : 9;
     }
 
     @Override
