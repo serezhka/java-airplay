@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -183,8 +184,9 @@ class MpegTsContinuityFixTest {
         // 7 garbage bytes then two packets (CC 1 then reset 0 → expect 2)
         System.arraycopy(payload(0x130, 1).array(), 0, junk, 7, 188);
         System.arraycopy(payload(0x130, 0).array(), 0, junk, 7 + 188, 188);
-        assertEquals(1, fix.rewrite(junk, 0, junk.length));
-        assertEquals(2, junk[7 + 188 + 3] & 0x0F);
+        byte[] before = junk.clone();
+        assertEquals(0, fix.rewrite(junk, 0, junk.length));
+        assertArrayEquals(before, junk);
     }
 
     @Test

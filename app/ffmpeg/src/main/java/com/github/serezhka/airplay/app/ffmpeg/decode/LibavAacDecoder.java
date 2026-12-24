@@ -51,6 +51,8 @@ public final class LibavAacDecoder implements AutoCloseable {
 
     /** Same ASC as GStreamer aac-eld appsrc / iOS AirPlay mirror ({@code codec_data=f8e85000}). */
     private static final byte[] ASC_ELD_44100_2 = hex("f8e85000");
+    /** AAC-ELD 48 kHz stereo. 44.1 kHz config on these frames is noise. */
+    private static final byte[] ASC_ELD_48000_2 = hex("f8e65000");
     private static final byte[] ASC_LC_44100_2 = hex("1210");
 
     private final int sampleRate;
@@ -66,7 +68,8 @@ public final class LibavAacDecoder implements AutoCloseable {
         this.sampleRate = sampleRate(info);
         this.channels = channels(info);
         boolean eld = info != null && info.getCompressionType() == AudioStreamInfo.CompressionType.AAC_ELD;
-        open(eld ? ASC_ELD_44100_2 : ASC_LC_44100_2, eld ? "AAC-ELD" : "AAC-LC");
+        byte[] asc = !eld ? ASC_LC_44100_2 : (sampleRate == 48000 ? ASC_ELD_48000_2 : ASC_ELD_44100_2);
+        open(asc, eld ? "AAC-ELD" : "AAC-LC");
     }
 
     public int sampleRate() {

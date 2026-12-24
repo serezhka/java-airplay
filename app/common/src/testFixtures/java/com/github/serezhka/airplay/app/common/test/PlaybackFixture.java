@@ -24,8 +24,10 @@ import java.util.function.DoubleSupplier;
  */
 public final class PlaybackFixture {
 
-    private static final int FRAME_COUNT = 60;
+    /** Wall-clock length of one synthetic watch. Short bursts miss stalls that show up after a second. */
+    public static final int WATCH_SECONDS = 4;
     private static final long FRAME_DELAY_MILLIS = 33;
+    public static final int WATCH_FRAMES = (int) (WATCH_SECONDS * 1000 / FRAME_DELAY_MILLIS);
 
     public static byte[] h264() {
         return resourceBytes("/test-pattern.h264");
@@ -59,6 +61,22 @@ public final class PlaybackFixture {
     /** Stereo AAC-LC ADTS sine at 44.1 kHz ({@code fixtures/audio/sine-44100-aac-lc.adts}). */
     public static byte[] aacLcAdts() {
         return resourceBytes("/fixtures/audio/sine-44100-aac-lc.adts");
+    }
+
+    /** Complete ADTS frames from {@link #aacLcAdts()}. Players decode one AU at a time. */
+    public static List<byte[]> aacLcAdtsFrames() {
+        return splitAdtsFrames(aacLcAdts());
+    }
+
+    /** AAC-LC access units with the ADTS header stripped (raw AAC for ASC decoders). */
+    public static List<byte[]> aacLcRawFrames() {
+        List<byte[]> adts = aacLcAdtsFrames();
+        List<byte[]> raw = new ArrayList<>(adts.size());
+        for (byte[] frame : adts) {
+            int header = adtsHeaderLength(frame);
+            raw.add(Arrays.copyOfRange(frame, header, frame.length));
+        }
+        return raw;
     }
 
     /**
@@ -101,48 +119,118 @@ public final class PlaybackFixture {
     }
 
     public static void play(Playback player) throws InterruptedException {
-        playVideo(player, FRAME_COUNT);
+        playVideo(player, WATCH_FRAMES);
     }
 
+    /**
+     * Feed whole Annex-B NALs, looping the one-second fixture until {@code frameCount}
+     * ticks. A byte split mid-NAL is not a decodable access unit.
+     */
     public static void playVideo(Playback player, int frameCount) throws InterruptedException {
-        byte[] video = h264();
-        int chunkSize = Math.max(1, (video.length + frameCount - 1) / frameCount);
-        for (int offset = 0, frames = 0; offset < video.length && frames < frameCount; offset += chunkSize, frames++) {
-            int length = Math.min(chunkSize, video.length - offset);
-            byte[] chunk = new byte[length];
-            System.arraycopy(video, offset, chunk, 0, length);
-            player.onVideo(chunk);
+        List<byte[]> units = annexBAccessUnits();
+        for (int i = 0; i < frameCount; i++) {
+            player.onVideo(units.get(i % units.size()));
             Thread.sleep(FRAME_DELAY_MILLIS);
         }
     }
 
-    /** Push ADTS frames in ~20 ms chunks (rough AAC-LC frame pacing). */
-    public static void playAacLc(Playback player) throws InterruptedException {
-        byte[] audio = aacLcAdts();
-        int chunk = Math.min(256, Math.max(64, audio.length / 40));
-        for (int offset = 0; offset < audio.length; offset += chunk) {
-            int length = Math.min(chunk, audio.length - offset);
-            player.onAudio(audio, offset, length);
-            Thread.sleep(20);
+    /**
+     * Group Annex-B NALs into access units. Parameter sets stay with the next slice,
+     * so a player sees a decodable frame rather than a lone NAL.
+     */
+    public static List<byte[]> annexBAccessUnits() {
+        List<byte[]> nals = annexBNalUnits();
+        List<byte[]> units = new ArrayList<>();
+        java.io.ByteArrayOutputStream current = new java.io.ByteArrayOutputStream();
+        for (byte[] nal : nals) {
+            current.write(nal, 0, nal.length);
+            if (isVclNal(nal)) {
+                units.add(current.toByteArray());
+                current.reset();
+            }
         }
+        if (current.size() > 0) {
+            units.add(current.toByteArray());
+        }
+        if (units.isEmpty()) {
+            return List.of(h264());
+        }
+        return units;
     }
 
-    /** Push raw ALAC AUs (~frame duration at 44.1 kHz / 4096). */
+    private static boolean isVclNal(byte[] nal) {
+        int i = 0;
+        if (nal.length >= 4 && nal[0] == 0 && nal[1] == 0 && nal[2] == 0 && nal[3] == 1) {
+            i = 4;
+        } else if (nal.length >= 3 && nal[0] == 0 && nal[1] == 0 && nal[2] == 1) {
+            i = 3;
+        }
+        if (i >= nal.length) {
+            return false;
+        }
+        int type = nal[i] & 0x1f;
+        return type >= 1 && type <= 5;
+    }
+
+    /** Push complete AAC-LC ADTS frames (~23 ms), looping only if the fixture is shorter than the watch. */
+    public static void playAacLc(Playback player) throws InterruptedException {
+        playRawAudioFrames(player, aacLcAdtsFrames(), 23);
+    }
+
+    /** Push raw ALAC AUs (~frame duration at 44.1 kHz / 4096), looping until the watch length. */
     public static void playAlac(Playback player) throws InterruptedException {
-        playRawAudioFrames(player, alacFrames(), 90);
+        playRawAudioFrames(player, alacFrames(), 93);
     }
 
-    /** Push raw AAC-ELD AUs (~11 ms at 44.1 kHz / 480). */
+    /** Push raw AAC-ELD AUs (~frame duration at 44.1 kHz / 480), looping until the watch length. */
     public static void playAacEld(Playback player) throws InterruptedException {
         playRawAudioFrames(player, aacEldFrames(), 11);
     }
 
     private static void playRawAudioFrames(Playback player, List<byte[]> frames, long delayMs)
             throws InterruptedException {
-        for (byte[] frame : frames) {
-            player.onAudio(frame);
-            Thread.sleep(delayMs);
+        long deadline = watchDeadline();
+        do {
+            for (byte[] frame : frames) {
+                player.onAudio(frame);
+                Thread.sleep(delayMs);
+            }
+        } while (System.nanoTime() < deadline);
+    }
+
+    private static long watchDeadline() {
+        return System.nanoTime() + TimeUnit.SECONDS.toNanos(WATCH_SECONDS);
+    }
+
+    static List<byte[]> splitAdtsFrames(byte[] data) {
+        List<byte[]> frames = new ArrayList<>();
+        int i = 0;
+        while (i + 7 <= data.length) {
+            if ((data[i] & 0xFF) != 0xFF || (data[i + 1] & 0xF0) != 0xF0) {
+                throw new IllegalStateException("ADTS sync lost at " + i);
+            }
+            int header = adtsHeaderLength(data, i);
+            int frameLen = ((data[i + 3] & 0x03) << 11)
+                    | ((data[i + 4] & 0xFF) << 3)
+                    | ((data[i + 5] & 0xE0) >> 5);
+            if (frameLen < header || i + frameLen > data.length) {
+                throw new IllegalStateException("Corrupt ADTS frame at " + i + " len=" + frameLen);
+            }
+            frames.add(Arrays.copyOfRange(data, i, i + frameLen));
+            i += frameLen;
         }
+        if (frames.isEmpty()) {
+            throw new IllegalStateException("Empty ADTS fixture");
+        }
+        return frames;
+    }
+
+    static int adtsHeaderLength(byte[] frame) {
+        return adtsHeaderLength(frame, 0);
+    }
+
+    private static int adtsHeaderLength(byte[] data, int offset) {
+        return (data[offset + 1] & 0x01) == 1 ? 7 : 9;
     }
 
     private static List<byte[]> lengthPrefixedFrames(String path) {

@@ -28,7 +28,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class FFmpegPlaybackTest {
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void playsMirrorH264() throws Exception {
         FFmpegPlayer player = new FFmpegPlayer();
         try {
@@ -38,6 +38,7 @@ class FFmpegPlaybackTest {
             assertTrue(player.isVideoProcessAlive(), "ffplay stopped while receiving H264");
         } finally {
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(player.isVideoProcessAlive(), "ffplay was not stopped after disconnect");
     }
@@ -50,13 +51,14 @@ class FFmpegPlaybackTest {
             for (int i = 0; i < 2; i++) {
                 player.onVideoFormat(new VideoStreamInfo("reconnect-" + i));
                 assertTrue(player.isVideoProcessAlive(), "ffplay did not start on pass " + i);
-                PlaybackFixture.playVideo(player, 30);
+                PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
                 assertTrue(player.isVideoProcessAlive(), "ffplay died on reconnect pass " + i);
                 player.onVideoSrcDisconnect();
                 assertFalse(player.isVideoProcessAlive(), "ffplay still alive after disconnect " + i);
             }
         } finally {
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
     }
 
@@ -73,7 +75,7 @@ class FFmpegPlaybackTest {
 
             Thread video = new Thread(() -> {
                 try {
-                    PlaybackFixture.playVideo(player, 40);
+                    PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -91,24 +93,25 @@ class FFmpegPlaybackTest {
         } finally {
             player.onAudioSrcDisconnect();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(player.isAudioSinkAlive());
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void audioOnlyThenDisconnect() throws Exception {
         PlaybackLifecycleHarness.audioOnlyThenDisconnect(probe(new FFmpegPlayer()));
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void alacOnlyThenDisconnect() throws Exception {
         PlaybackLifecycleHarness.alacOnlyThenDisconnect(probe(new FFmpegPlayer()));
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void aacEldOnlyThenDisconnect() throws Exception {
         PlaybackLifecycleHarness.aacEldOnlyThenDisconnect(probe(new FFmpegPlayer()));
     }
@@ -126,13 +129,13 @@ class FFmpegPlaybackTest {
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void idempotentDoubleDisconnect() throws Exception {
         PlaybackLifecycleHarness.idempotentDoubleDisconnect(probe(new FFmpegPlayer()));
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void hlsVolumeStopMidPlayThenMirror() throws Exception {
         Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-vol-");
         PlaybackLifecycleHarness.hlsVolumeStopMidPlayThenMirror(
@@ -140,7 +143,7 @@ class FFmpegPlaybackTest {
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void mirrorTearsActiveHls() throws Exception {
         Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-tear-");
         PlaybackLifecycleHarness.mirrorTearsActiveHls(
@@ -148,10 +151,9 @@ class FFmpegPlaybackTest {
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void hlsPauseResumeSeekThenBackToMirror() throws Exception {
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
-        System.setProperty("airplay.ffmpeg.hls.headless", "true");
         Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-");
         FFmpegPlayer player = new FFmpegPlayer();
         CountDownLatch presentedLatch = new CountDownLatch(1);
@@ -168,9 +170,10 @@ class FFmpegPlaybackTest {
 
         try {
             player.onVideoFormat(new VideoStreamInfo("pre-hls"));
-            PlaybackFixture.playVideo(player, 20);
+            PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(player.isVideoProcessAlive());
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
 
             // 20s media so pause/seek do not race ENDLIST. Feed the .ts — same
             // FfmpegHlsPipeline path as a playlist; local m3u8 demux is flaky on some CI ffplays.
@@ -182,13 +185,13 @@ class FFmpegPlaybackTest {
 
             boolean presented = presentedLatch.await(25, TimeUnit.SECONDS);
             PlaybackFixture.awaitTrue(player::isHlsActive, 5_000, "HLS never became active");
-            PlaybackFixture.awaitPosition(() -> player.info().position(), 0.3, 25_000);
-            assertTrue(presented || player.info().position() >= 0.3,
-                    "onPresented never fired and clock did not advance");
+            PlaybackFixture.awaitPosition(() -> player.info().position(), 3.0, 25_000);
+            assertTrue(presented, "HLS never showed a picture");
+            assertTrue(player.info().position() >= 3.0, "HLS clock did not advance");
 
             double beforePause = player.info().position();
             player.onPause();
-            Thread.sleep(700);
+            Thread.sleep(2_000);
             double duringPause = player.info().position();
             assertTrue(Math.abs(duringPause - beforePause) < 0.6,
                     "position should hold while paused: " + beforePause + " -> " + duringPause);
@@ -204,12 +207,12 @@ class FFmpegPlaybackTest {
             Thread.sleep(300);
 
             player.onVideoFormat(new VideoStreamInfo("post-hls"));
-            PlaybackFixture.playVideo(player, 20);
+            PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(player.isVideoProcessAlive(), "mirror did not restart after HLS");
         } finally {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
-            System.clearProperty("airplay.ffmpeg.hls.headless");
+            player.onPresentationEnded();
             PlaybackLifecycleHarness.deleteQuietly(hlsDir);
         }
     }

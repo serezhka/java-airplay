@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Base64;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -99,6 +100,106 @@ class HlsUriRewriteTest {
         assertFalse(filtered.contains("low.m3u8"));
         assertFalse(filtered.contains("mid.m3u8"));
         assertEquals(1, filtered.split("#EXT-X-STREAM-INF:", -1).length - 1);
+    }
+
+    @Test
+    void startupPickStaysUnderUnmeasuredBandwidthBudget() {
+        String master = """
+                #EXTM3U
+                #EXT-X-MEDIA:URI="mlhls://localhost/itag/234/xtags/en/mediadata.m3u8",TYPE=AUDIO,GROUP-ID="234",DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=802665,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=640x360,AUDIO="234",FRAME-RATE=25
+                mlhls://localhost/itag/230/mediadata.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=1354055,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=854x480,AUDIO="234",FRAME-RATE=25
+                mlhls://localhost/itag/231/mediadata.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=4600537,CODECS="avc1.4D4020,mp4a.40.2",RESOLUTION=1280x720,AUDIO="234",FRAME-RATE=50
+                mlhls://localhost/itag/311/mediadata.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=8083730,CODECS="avc1.64002A,mp4a.40.2",RESOLUTION=1920x1080,AUDIO="234",FRAME-RATE=50
+                mlhls://localhost/itag/312/mediadata.m3u8
+                """;
+
+        String filtered = HlsUriRewrite.preferAvcVariants(master);
+
+        assertTrue(filtered.contains("itag/231/mediadata.m3u8"), filtered);
+        assertFalse(filtered.contains("itag/312/"));
+        assertFalse(filtered.contains("itag/311/"));
+        assertFalse(filtered.contains("itag/230/"));
+    }
+
+    @Test
+    void failedStartupRungFallsBackToLargestDisplayFit() {
+        String master = """
+                #EXTM3U
+                #EXT-X-MEDIA:URI="mlhls://localhost/itag/234/xtags/en/mediadata.m3u8",TYPE=AUDIO,GROUP-ID="234",DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=802665,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=640x360,AUDIO="234",FRAME-RATE=25
+                mlhls://localhost/itag/230/mediadata.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=1354055,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=854x480,AUDIO="234",FRAME-RATE=25
+                mlhls://localhost/itag/231/mediadata.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=4600537,CODECS="avc1.4D4020,mp4a.40.2",RESOLUTION=1280x720,AUDIO="234",FRAME-RATE=50
+                mlhls://localhost/itag/311/mediadata.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=8083730,CODECS="avc1.64002A,mp4a.40.2",RESOLUTION=1920x1080,AUDIO="234",FRAME-RATE=50
+                mlhls://localhost/itag/312/mediadata.m3u8
+                """;
+
+        String filtered = HlsUriRewrite.preferAvcVariants(
+                master, Set.of("mlhls://localhost/itag/231/mediadata.m3u8"));
+
+        assertTrue(filtered.contains("itag/312/mediadata.m3u8"), filtered);
+        assertFalse(filtered.contains("itag/231/"));
+        assertFalse(filtered.contains("itag/230/"));
+        assertFalse(filtered.contains("itag/311/"));
+    }
+
+    @Test
+    void startupPickUsesLowestRungWhenEntireLadderExceedsBudget() {
+        String master = """
+                #EXTM3U
+                #EXT-X-STREAM-INF:BANDWIDTH=4000000,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=30
+                mlhls://localhost/itag/low.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=30
+                mlhls://localhost/itag/high.m3u8
+                """;
+
+        String filtered = HlsUriRewrite.preferAvcVariants(master);
+
+        assertTrue(filtered.contains("itag/low.m3u8"), filtered);
+        assertFalse(filtered.contains("itag/high.m3u8"));
+    }
+
+    @Test
+    void startupPickRespectsAdvertisedDisplay() {
+        String master = """
+                #EXTM3U
+                #EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=854x480,FRAME-RATE=30
+                mlhls://localhost/itag/480.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS="avc1.4D401F,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=30
+                mlhls://localhost/itag/720.m3u8
+                """;
+
+        String filtered = HlsUriRewrite.preferAvcVariants(
+                master, Set.of(), HlsUriRewrite.VariantConstraints.startup(854, 480, 30));
+
+        assertTrue(filtered.contains("itag/480.m3u8"), filtered);
+        assertFalse(filtered.contains("itag/720.m3u8"));
+    }
+
+    @Test
+    void preferAvcVariantsSkipsExcludedVideoUris() {
+        String master = """
+                #EXTM3U
+                #EXT-X-MEDIA:URI="http://localhost/a.m3u8",TYPE=AUDIO,GROUP-ID="234",DEFAULT=YES
+                #EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1.4D401E,mp4a.40.2",AUDIO="234"
+                http://localhost/low.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS="avc1.640028,mp4a.40.2",AUDIO="234"
+                http://localhost/high.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS="avc1.4D401F,mp4a.40.2",AUDIO="234"
+                http://localhost/mid.m3u8
+                """;
+
+        String filtered = HlsUriRewrite.preferAvcVariants(master, Set.of("http://localhost/high.m3u8"));
+
+        assertTrue(filtered.contains("mid.m3u8"));
+        assertFalse(filtered.contains("high.m3u8"));
+        assertFalse(filtered.contains("low.m3u8"));
     }
 
     @Test

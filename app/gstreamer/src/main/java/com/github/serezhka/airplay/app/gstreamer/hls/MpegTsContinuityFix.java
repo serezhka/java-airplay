@@ -142,51 +142,21 @@ final class MpegTsContinuityFix {
         if (buffer == null) {
             return PadProbeReturn.OK;
         }
-
-        ByteBuffer mapped = buffer.map(false);
+        // Rewrite continuity counters in the mapped buffer. Replacing the probe
+        // buffer is not reliable on this GStreamer binding and hid the PAT, so
+        // the demuxer saw EOS with no program. A partial packet stays in place
+        // and the next buffer continues it.
+        ByteBuffer mapped = buffer.map(true);
         if (mapped == null) {
             return PadProbeReturn.OK;
         }
-        int inLen = mapped.remaining();
-        byte[] input = new byte[inLen];
         try {
-            mapped.get(input);
+            int fixed = rewrite(mapped);
+            if (fixed > 0) {
+                noteRewrite(fixed);
+            }
         } finally {
             buffer.unmap();
-        }
-
-        if (inLen == 0 && pendingLen == 0) {
-            return PadProbeReturn.OK;
-        }
-
-        int pendingBefore = pendingLen;
-        if (pendingBefore > 0) {
-            System.arraycopy(pending, 0, pendingSnapshot, 0, pendingBefore);
-        }
-        System.arraycopy(lastCc, 0, lastCcSnapshot, 0, PID_COUNT);
-
-        ProcessResult result = processWithPending(input);
-        if (result.data.length == 0) {
-            // Held incomplete tail in pending — do not forward a partial packet.
-            return PadProbeReturn.DROP;
-        }
-
-        boolean mustReplace = result.fixed > 0
-                || result.usedPending
-                || result.data.length != inLen;
-        if (!mustReplace) {
-            return PadProbeReturn.OK;
-        }
-        if (!CAN_REPLACE || !replaceBuffer(info, buffer, result.data, 0, result.data.length)) {
-            System.arraycopy(lastCcSnapshot, 0, lastCc, 0, PID_COUNT);
-            pendingLen = pendingBefore;
-            if (pendingBefore > 0) {
-                System.arraycopy(pendingSnapshot, 0, pending, 0, pendingBefore);
-            }
-            return PadProbeReturn.OK;
-        }
-        if (result.fixed > 0) {
-            noteRewrite(result.fixed);
         }
         return PadProbeReturn.OK;
     }
@@ -281,15 +251,14 @@ final class MpegTsContinuityFix {
 
     int rewrite(byte[] data, int offset, int length) {
         int limit = offset + length;
-        int syncAt = offset;
-        if (length > 0 && (data[offset] & 0xFF) != 0x47) {
-            syncAt = findSync(data, offset, limit);
-            if (syncAt < 0) {
-                return 0;
-            }
+        // Only rewrite a buffer that already starts on a packet boundary.
+        // Hunting for 0x47 inside a mid-packet buffer rewrites payload and the
+        // demuxer then reports continuity errors and no video frames.
+        if (length < TS_PACKET || (data[offset] & 0xFF) != 0x47 || !looksAligned(data, offset, limit)) {
+            return 0;
         }
-        int full = ((limit - syncAt) / TS_PACKET) * TS_PACKET;
-        return rewriteAligned(data, syncAt, full);
+        int full = (length / TS_PACKET) * TS_PACKET;
+        return rewriteAligned(data, offset, full);
     }
 
     int rewriteAligned(byte[] data, int offset, int length) {
@@ -448,7 +417,9 @@ final class MpegTsContinuityFix {
             }
             packets++;
         }
-        int need = offset + TS_PACKET * 3 <= limit ? 3 : (offset + TS_PACKET * 2 <= limit ? 2 : 1);
-        return packets >= need;
+        // One sync byte is not enough: 0x47 appears inside payload. Require a
+        // following packet whenever the buffer is long enough to contain one.
+        int need = offset + TS_PACKET * 3 <= limit ? 3 : (offset + TS_PACKET * 2 <= limit ? 2 : 0);
+        return need >= 2 && packets >= need;
     }
 }

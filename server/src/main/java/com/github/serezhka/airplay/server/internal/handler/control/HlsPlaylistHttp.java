@@ -2,8 +2,10 @@ package com.github.serezhka.airplay.server.internal.handler.control;
 
 import com.dd.plist.NSData;
 import com.dd.plist.NSDictionary;
+import com.github.serezhka.airplay.server.AirPlayConfig;
 import com.github.serezhka.airplay.server.Playback;
 import com.github.serezhka.airplay.server.internal.handler.session.HlsCdnProxy;
+import com.github.serezhka.airplay.server.internal.handler.session.HlsMediaUriClassifier;
 import com.github.serezhka.airplay.server.internal.handler.session.HlsPlaylistState;
 import com.github.serezhka.airplay.server.internal.handler.session.HlsUriRewrite;
 import com.github.serezhka.airplay.server.internal.handler.session.PlaylistRequest;
@@ -28,10 +30,14 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * HTTP playlist / FCUP exchange paths used by YouTube-style HLS (GET /playlist +
@@ -46,6 +52,9 @@ final class HlsPlaylistHttp {
     private final HlsSessionControl hlsSession;
     private final Playback airPlayConsumer;
     private final ControlResponses responses;
+    private final AirPlayConfig airPlayConfig;
+    /** Cap empty-FCUP plist dumps so a sender storm cannot fill the disk. */
+    private final AtomicInteger emptyFcupDumps = new AtomicInteger();
 
     void handleUnhandledUrlResponse(ChannelHandlerContext ctx, FullHttpRequest request, NSDictionary action) {
         var params = action.get("params") instanceof NSDictionary dictionary ? dictionary : null;
@@ -56,9 +65,20 @@ final class HlsPlaylistHttp {
         var fcupResponseURL = normalizeFcupUrl(params.get("FCUP_Response_URL").toJavaObject(String.class));
         var session = resolveSession(request);
         if (params.get("FCUP_Response_Data") == null) {
-            log.warn("FCUP response without data: url={}, session={}", fcupResponseURL, session.getId());
+            // The sender often still includes status when the body is empty.
+            Object status = params.get("FCUP_Response_StatusCode");
+            Object headers = params.get("FCUP_Response_Headers");
+            log.warn("FCUP response without data: url={}, session={}, status={}, headers={}, keys={}",
+                    fcupResponseURL, session.getId(), status, headers, params.allKeys());
+            maybeDumpEmptyFcup(session.getId(), fcupResponseURL, action);
             var hls = session.getHlsPlaylistState();
             if (hls != null && !hls.isWaitingForMasterChange()) {
+                if (fcupResponseURL != null && fcupResponseURL.contains("mediadata.m3u8")) {
+                    hls.noteFailedMediaUri(fcupResponseURL);
+                    if (tryNextAvcVariantAfterFailure(ctx, session, hls, fcupResponseURL)) {
+                        return;
+                    }
+                }
                 continueMediaPrefetch(session, hls);
             }
             return;
@@ -93,6 +113,7 @@ final class HlsPlaylistHttp {
                     } else {
                         hls.storeMasterPlaylist(body, remoteMediaUris);
                         hls.recordRawMasterIfChanged(fcupResponse);
+                        maybeDumpMaster(session.getId(), fcupResponse);
                         log.debug("HLS master received: {} media playlists queued ({} video), state={}",
                                 hls.pendingMediaUriCount(), hls.videoMediaUriCount(), hls);
                         if (!hls.isPlaybackStarted()) {
@@ -188,9 +209,67 @@ final class HlsPlaylistHttp {
     }
 
     private void continueMediaPrefetch(Session session, HlsPlaylistState hls) {
-        if (hls.hasMoreMediaUris()) {
-            hlsFcupService.sendFcupRequest(session, hls.nextMediaUri());
+        while (hls.hasMoreMediaUris()) {
+            String next = hls.nextMediaUri();
+            if (next == null) {
+                return;
+            }
+            // Do not keep hammering a URI the sender already 404'd.
+            if (hls.isFailedMediaUri(next)) {
+                continue;
+            }
+            hlsFcupService.sendFcupRequest(session, next);
+            return;
         }
+    }
+
+    /**
+     * Startup rung sometimes 404s over FCUP. One retry asks for the largest AVC
+     * that fits the display — the playlist the sender is most likely to have built.
+     * Rebuild the local master once, excluding failed video URIs, and prefetch again.
+     *
+     * @return true if a different video URI was queued
+     */
+    private boolean tryNextAvcVariantAfterFailure(ChannelHandlerContext ctx, Session session,
+                                                  HlsPlaylistState hls, String failedUri) {
+        String raw = hls.getLastRawMasterBody();
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        if (!HlsMediaUriClassifier.isLikelyVideo(failedUri)) {
+            return false;
+        }
+        if (!hls.tryConsumeVideoFallback()) {
+            log.warn("FCUP 404 on {} — not walking the rest of the ladder session={}",
+                    failedUri, session.getId());
+            return false;
+        }
+        String filtered = HlsUriRewrite.preferAvcVariants(raw, hls.failedMediaUris(), variantConstraints());
+        if (filtered.equals(raw)) {
+            return false;
+        }
+        List<String> remoteMediaUris;
+        try {
+            remoteMediaUris = HlsUriRewrite.extractMediaUris(filtered);
+        } catch (PlaylistParserException e) {
+            log.warn("FCUP 404 fallback: cannot parse next AVC master", e);
+            return false;
+        }
+        String localBody = HlsUriRewrite.rewritePlaylist(filtered, playlistBaseUrl(ctx), session.getId());
+        String previousVideo = hls.getVideoMediaUris().isEmpty() ? null : hls.getVideoMediaUris().get(0);
+        try {
+            hls.storeMasterPlaylist(localBody, remoteMediaUris);
+        } catch (PlaylistParserException e) {
+            log.warn("FCUP 404 fallback: cannot store next AVC master", e);
+            return false;
+        }
+        String nextVideo = hls.getVideoMediaUris().isEmpty() ? null : hls.getVideoMediaUris().get(0);
+        if (nextVideo == null || nextVideo.equals(previousVideo) || hls.isFailedMediaUri(nextVideo)) {
+            return false;
+        }
+        log.warn("FCUP 404 on {} — retrying next AVC video {}", failedUri, nextVideo);
+        hlsFcupService.sendFcupRequest(session, nextVideo);
+        return true;
     }
 
     private boolean replyPendingPlaylists(Session session, String remoteUri, String body) {
@@ -338,8 +417,19 @@ final class HlsPlaylistHttp {
     private record MasterRewrite(String localBody, List<String> remoteMediaUris) {
     }
 
+    private HlsUriRewrite.VariantConstraints variantConstraints() {
+        int width = airPlayConfig.getWidth();
+        int height = airPlayConfig.getHeight();
+        int fps = airPlayConfig.getFps();
+        return HlsUriRewrite.VariantConstraints.startup(
+                width > 0 ? width : 1920,
+                height > 0 ? height : 1080,
+                fps > 0 ? fps : 60);
+    }
+
     private MasterRewrite rewriteMasterPlaylist(String masterPlaylist, String baseUrl, String sessionId) {
-        String filteredRemote = HlsUriRewrite.preferAvcVariants(masterPlaylist);
+        String filteredRemote = HlsUriRewrite.preferAvcVariants(
+                masterPlaylist, Set.of(), variantConstraints());
         if (!filteredRemote.equals(masterPlaylist)) {
             log.debug("Filtered HLS master to AVC variants and the default audio track");
         }
@@ -364,6 +454,48 @@ final class HlsPlaylistHttp {
             return "mlhls://localhost" + bare.substring(playlistIdx + "/playlist".length());
         }
         return bare;
+    }
+
+    /**
+     * Opt-in via {@code -Dairplay.hls.fcup.dump=true}. Writes the reverse-event plist
+     * for empty mediadata/master replies so a failed start can be diagnosed offline.
+     */
+    private void maybeDumpEmptyFcup(String sessionId, String url, NSDictionary action) {
+        if (!Boolean.getBoolean("airplay.hls.fcup.dump")) {
+            return;
+        }
+        int n = emptyFcupDumps.incrementAndGet();
+        if (n > 40) {
+            return;
+        }
+        try {
+            Path dir = Path.of(System.getProperty("airplay.logs.directory", "logs"), "fcup-empty");
+            Files.createDirectories(dir);
+            String safeUrl = url == null ? "unknown" : url.replaceAll("[^a-zA-Z0-9._-]+", "_");
+            if (safeUrl.length() > 80) {
+                safeUrl = safeUrl.substring(0, 80);
+            }
+            Path file = dir.resolve(n + "-" + sessionId + "-" + safeUrl + ".plist");
+            Files.writeString(file, action.toXMLPropertyList(), StandardCharsets.UTF_8);
+            log.info("FCUP empty dump written {}", file.toAbsolutePath());
+        } catch (Exception e) {
+            log.debug("FCUP empty dump failed: {}", e.toString());
+        }
+    }
+
+    private void maybeDumpMaster(String sessionId, String rawMaster) {
+        if (!Boolean.getBoolean("airplay.hls.fcup.dump") || rawMaster == null) {
+            return;
+        }
+        try {
+            Path dir = Path.of(System.getProperty("airplay.logs.directory", "logs"), "fcup-master");
+            Files.createDirectories(dir);
+            Path file = dir.resolve(sessionId + "-raw-master.m3u8");
+            Files.writeString(file, rawMaster, StandardCharsets.UTF_8);
+            log.info("FCUP raw master dump written {} ({} bytes)", file.toAbsolutePath(), rawMaster.length());
+        } catch (Exception e) {
+            log.debug("FCUP master dump failed: {}", e.toString());
+        }
     }
 
     private Session resolveSession(FullHttpRequest request) {

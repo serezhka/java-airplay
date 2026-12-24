@@ -12,10 +12,10 @@ final class MseCastTestSupport {
 
     static void assumeCastEnvironment() {
         String os = System.getProperty("os.name", "").toLowerCase();
-        boolean windows = os.contains("win");
+        boolean desktopOs = os.contains("win") || os.contains("mac");
         String display = System.getenv("DISPLAY");
-        assumeTrue(windows || (display != null && !display.isBlank()),
-                "Need DISPLAY (xvfb-run) or Windows desktop for browser cast");
+        assumeTrue(desktopOs || (display != null && !display.isBlank()),
+                "Need DISPLAY (xvfb-run) or a Windows/macOS desktop for browser cast");
 
         String browser = System.getProperty("airplay.mse.cast.browser",
                 System.getProperty("airplay.mse.browser", ""));

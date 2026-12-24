@@ -21,6 +21,7 @@ dependencies {
     testImplementation(libs.archunit.junit6)
     testFixturesImplementation(platform(libs.junit.bom))
     testFixturesImplementation(libs.junit.jupiter)
+    testImplementation(testFixtures(project()))
     "integrationTestImplementation"(testFixtures(project()))
 }
 

@@ -36,7 +36,7 @@ class MsePlaybackTest {
     @BeforeAll
     static void ciDefaults() {
         System.setProperty("airplay.mse.headless",
-                System.getProperty("airplay.mse.headless", "true"));
+                System.getProperty("airplay.mse.headless", "false"));
         System.setProperty("airplay.mse.allow-file-hls",
                 System.getProperty("airplay.mse.allow-file-hls", "true"));
     }
@@ -65,7 +65,7 @@ class MsePlaybackTest {
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void reconnectsMirrorTwice() throws Exception {
         assumeBrowser();
         MsePlayer player = new MsePlayer(30);
@@ -74,7 +74,7 @@ class MsePlaybackTest {
                 player.onVideoFormat(new VideoStreamInfo("mse-reconnect-" + i));
                 assertTrue(awaitBrowser(player), "browser not ready on pass " + i);
                 assertTrue(player.isMirrorActive(), "mirror not active on pass " + i);
-                PlaybackFixture.playVideo(player, 30);
+                PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
                 player.onVideoSrcDisconnect();
                 assertFalse(player.isMirrorActive(), "mirror still active after disconnect " + i);
             }
@@ -99,7 +99,7 @@ class MsePlaybackTest {
 
             Thread video = new Thread(() -> {
                 try {
-                    PlaybackFixture.playVideo(player, 40);
+                    PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -121,7 +121,7 @@ class MsePlaybackTest {
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void audioOnlyThenDisconnect() throws Exception {
         assumeBrowser();
         MsePlayer player = new MsePlayer(30);
@@ -133,7 +133,7 @@ class MsePlaybackTest {
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void alacOnlyThenDisconnect() throws Exception {
         assumeBrowser();
         MsePlayer player = new MsePlayer(30);
@@ -145,7 +145,7 @@ class MsePlaybackTest {
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void aacEldOnlyThenDisconnect() throws Exception {
         assumeBrowser();
         MsePlayer player = new MsePlayer(30);
@@ -181,7 +181,7 @@ class MsePlaybackTest {
     }
 
     @Test
-    @Timeout(60)
+    @Timeout(90)
     void idempotentDoubleDisconnect() throws Exception {
         assumeBrowser();
         MsePlayer player = new MsePlayer(30);
@@ -193,7 +193,7 @@ class MsePlaybackTest {
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void hlsVolumeStopMidPlayThenMirror() throws Exception {
         assumeBrowser();
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
@@ -208,7 +208,7 @@ class MsePlaybackTest {
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void mirrorTearsActiveHls() throws Exception {
         assumeBrowser();
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
@@ -223,7 +223,7 @@ class MsePlaybackTest {
     }
 
     @Test
-    @Timeout(120)
+    @Timeout(180)
     void hlsPauseResumeSeekThenBackToMirror() throws Exception {
         assumeBrowser();
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
@@ -244,7 +244,7 @@ class MsePlaybackTest {
         try {
             player.onVideoFormat(new VideoStreamInfo("pre-hls"));
             assertTrue(awaitBrowser(player));
-            PlaybackFixture.playVideo(player, 20);
+            PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             player.onVideoSrcDisconnect();
 
             PlaybackFixture.HlsFixture hls = PlaybackFixture.generateHlsPlaylist(hlsDir, 20);
@@ -253,11 +253,12 @@ class MsePlaybackTest {
                     "#EXTM3U\n#EXTINF:20.0,\nsmoke.ts\n#EXT-X-ENDLIST\n");
 
             PlaybackFixture.awaitTrue(player::isHlsActive, 5_000, "HLS never became active");
-            PlaybackFixture.awaitPosition(() -> player.info().position(), 0.3, 15_000);
+            PlaybackFixture.awaitPosition(() -> player.info().position(), 3.0, 20_000);
+            assertTrue(presentedLatch.await(5, TimeUnit.SECONDS), "HLS never showed a picture");
 
             double beforePause = player.info().position();
             player.onPause();
-            Thread.sleep(700);
+            Thread.sleep(2_000);
             double duringPause = player.info().position();
             assertTrue(Math.abs(duringPause - beforePause) < 0.6,
                     "position should hold while paused: " + beforePause + " -> " + duringPause);
@@ -275,7 +276,7 @@ class MsePlaybackTest {
 
             player.onVideoFormat(new VideoStreamInfo("post-hls"));
             assertTrue(awaitBrowser(player));
-            PlaybackFixture.playVideo(player, 20);
+            PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(player.isMirrorActive(), "mirror did not restart after HLS");
         } finally {
             player.onPlaylistRemoved();

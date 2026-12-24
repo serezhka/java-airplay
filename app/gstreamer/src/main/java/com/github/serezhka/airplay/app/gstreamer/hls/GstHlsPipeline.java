@@ -21,7 +21,7 @@ import org.freedesktop.gstreamer.event.SeekFlags;
 import org.freedesktop.gstreamer.event.SeekType;
 import org.freedesktop.gstreamer.interfaces.VideoOverlay;
 
-import javax.swing.JFrame;
+import java.awt.Canvas;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -74,7 +74,8 @@ public final class GstHlsPipeline {
     private final AtomicBoolean presented = new AtomicBoolean();
     private Pipeline pipeline;
     private Element videoSink;
-    private JFrame window;
+    private Canvas hlsCanvas;
+    private VideoOverlay hlsOverlay;
     private String uri;
     private volatile Double pendingSeekSeconds;
     private final AtomicInteger seekAttempts = new AtomicInteger();
@@ -92,6 +93,19 @@ public final class GstHlsPipeline {
     private final ScrubClock scrubClock = new ScrubClock();
     private volatile double volumeLinear = 1.0;
     private volatile int pipelineGeneration;
+    /** Ignore bus EOS/errors while a new item URI is applied on the same playbin. */
+    private volatile long ignoreBusUntilNanos;
+    /**
+     * playbin keeps the previous item's PTS across a URI change until a seek to 0 lands.
+     * Reporting that PTS makes the sender start the next item at the old minute.
+     */
+    private volatile boolean positionResetPending;
+    /** Ignore a transient near-zero query while the playbin is still leaving READY. */
+    private volatile long acceptResetAfterNanos;
+    private int positionResetTries;
+    private boolean positionResetSawLow;
+    private int pipelineBuilds;
+    private int uriRetargets;
     private final Object pipelineLock = new Object();
     /** CONTINUITY bus spam can stall the JVM logger; coalesce. */
     private long lastContinuityLogNanos;
@@ -101,6 +115,10 @@ public final class GstHlsPipeline {
         // Build on the GStreamer service thread — never on Netty (same rule as teardown).
         Runnable build = () -> {
             synchronized (pipelineLock) {
+                if (pipeline != null) {
+                    retargetLocked(playlistUri, volumeLinear);
+                    return;
+                }
                 orphanPipelineLocked("replace");
                 uri = playlistUri;
                 paused = false;
@@ -142,6 +160,7 @@ public final class GstHlsPipeline {
             // sync=true: share pipeline clock with playbin audio (avoids free-run desync).
             display = GstVideoSinkFactory.create("hls", true);
             videoSink = display.sink();
+            disableQos(videoSink);
         }
 
         final int generation = ++pipelineGeneration;
@@ -152,34 +171,42 @@ public final class GstHlsPipeline {
         pipeline.set("uri", uri);
         pipeline.set("volume", volumeLinear);
         pipeline.set("video-sink", videoSink);
+        if (headless) {
+            // Mirror already forces fakesink audio under airplay.gst.appsink; HLS must too —
+            // autoaudiosink/pulsesink on headless runners can stall preroll (POSITION stays 0).
+            Element audioSink = ElementFactory.make("fakesink", "hls-audio-sink");
+            audioSink.set("sync", true);
+            audioSink.set("async", false);
+            pipeline.set("audio-sink", audioSink);
+        }
         GstHlsAutoplug.install(pipeline);
         watchFirstPicture(videoSink);
         log.info("HLS pipeline using playbin3 headless={}", headless);
 
         if (!headless && display != null && display.overlay() && display.canvas() != null) {
-            window = GstFullscreenWindow.create(display.canvas());
-            GstFullscreenWindow.show(window);
+            hlsCanvas = display.canvas();
             Element overlaySink = GstVideoSinkFactory.overlayTarget(videoSink, "hls-sink");
-            VideoOverlay overlay = VideoOverlay.wrap(overlaySink);
-            long hwnd = Native.getComponentID(display.canvas());
+            hlsOverlay = VideoOverlay.wrap(overlaySink);
             pipeline.getBus().setSyncHandler(message -> {
                 if (!VideoOverlay.isPrepareWindowHandleMessage(message)) {
                     return BusSyncReply.PASS;
                 }
                 // Never invokeAndWait(EDT) from a GST sync handler — deadlocks d3d11 on Windows.
-                overlay.setWindowHandle(hwnd);
+                bindHlsOverlay();
                 return BusSyncReply.DROP;
             });
+            presentHlsWindow();
         }
 
+        pipelineBuilds++;
         pipeline.getBus().connect((Bus.EOS) source -> {
-            if (generation != pipelineGeneration || uri == null) {
+            if (generation != pipelineGeneration || uri == null || busIgnored()) {
                 return;
             }
             markEndedAndRefresh("EOS");
         });
         pipeline.getBus().connect((Bus.ERROR) (source, code, message) -> {
-            if (generation != pipelineGeneration || uri == null || ended) {
+            if (generation != pipelineGeneration || uri == null || ended || busIgnored()) {
                 return;
             }
             log.error("HLS pipeline error: code={} message={}", code, message);
@@ -260,11 +287,9 @@ public final class GstHlsPipeline {
         Pipeline orphan = pipeline;
         pipeline = null;
         videoSink = null;
-        JFrame closingWindow = window;
-        window = null;
-        if (closingWindow != null) {
-            GstFullscreenWindow.hide(closingWindow);
-        }
+        // Leave the shared frame up. The next stream or mirror replaces the child.
+        hlsCanvas = null;
+        hlsOverlay = null;
         if (orphan == null) {
             return;
         }
@@ -377,6 +402,10 @@ public final class GstHlsPipeline {
         ended = false;
         positionBaseSeconds = positionSeconds;
         positionAnchorNanos = System.nanoTime();
+        // A caller asked for this position. Stop hiding the previous item's clock,
+        // or a resume/start offset stays pinned at 0 and the sender seeks back.
+        positionResetPending = false;
+        acceptResetAfterNanos = 0;
         // Demux often answers with the previous picture or an earlier keyframe.
         // Hold the scrub clock so /playback-info does not step backward.
         scrubClock.arm(positionSeconds);
@@ -406,11 +435,163 @@ public final class GstHlsPipeline {
         return pipeline != null || uri != null;
     }
 
+    /** How many playbins were constructed (a URI change on the same one does not count). */
+    int pipelineBuilds() {
+        return pipelineBuilds;
+    }
+
+    /** How many times a new item replaced the URI without closing the window. */
+    int uriRetargets() {
+        return uriRetargets;
+    }
+
+    private void retargetLocked(String playlistUri, double volumeLinear) {
+        // Hide the old minute before any playback-info read can observe it.
+        positionResetPending = true;
+        acceptResetAfterNanos = System.nanoTime() + 5_000_000_000L;
+        positionResetTries = 0;
+        positionResetSawLow = false;
+        uri = playlistUri;
+        paused = false;
+        ended = false;
+        positionBaseSeconds = 0;
+        positionAnchorNanos = System.nanoTime();
+        startedAtNanos = System.nanoTime();
+        lastEndedNotifyNanos = 0;
+        mediaClockTrusted = false;
+        playlistDurationSeconds = 0;
+        continuitySuppressed = 0;
+        lastContinuityLogNanos = 0;
+        this.volumeLinear = HlsPlaybackMath.clampVolume(volumeLinear);
+        presented.set(false);
+        // The first-picture probe removes itself. A retarget must arm it again or the
+        // next item never announces a frame and the sender stays on the spinner.
+        watchFirstPicture(videoSink);
+        seekPicturePending = false;
+        scrubClock.clear();
+        pendingSeekSeconds = null;
+        cancelSeekRetry();
+        // Old item's PTS must not meet the new item's clock (QoS then drops every frame).
+        ignoreBusUntilNanos = System.nanoTime() + 1_500_000_000L;
+        uriRetargets++;
+        presentHlsWindow();
+        log.info("HLS retarget uri={} (same window)", playlistUri);
+        try {
+            pipeline.setState(State.READY);
+            pipeline.set("uri", playlistUri);
+            pipeline.set("volume", volumeLinear);
+            pipeline.setState(State.PAUSED);
+            pendingSeekSeconds = 0.0;
+            seekAttempts.set(0);
+            tryPendingSeek("retarget");
+            pipeline.play();
+            seekScheduler.schedule(this::confirmPositionReset, 400, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException e) {
+            log.warn("HLS retarget failed, rebuilding: {}", e.toString());
+            orphanPipelineLocked("retarget-failed");
+            uri = playlistUri;
+            buildPipeline();
+        }
+    }
+
+    /** Put the stream canvas back into the shared frame and rebind the overlay. */
+    private void presentHlsWindow() {
+        if (hlsCanvas == null) {
+            return;
+        }
+        GstFullscreenWindow.placeFront(hlsCanvas);
+        bindHlsOverlay();
+    }
+
+    private void bindHlsOverlay() {
+        if (hlsOverlay == null || hlsCanvas == null) {
+            return;
+        }
+        long hwnd = Native.getComponentID(hlsCanvas);
+        if (hwnd != 0) {
+            hlsOverlay.setWindowHandle(hwnd);
+        }
+        // The sink raises its own window as it maps. Put the held frame back above it.
+        GstFullscreenWindow.raiseHold();
+    }
+
+    /** Drop the reset guard only after the playbin clock is actually near zero. */
+    private void confirmPositionReset() {
+        if (!positionResetPending || pipeline == null) {
+            return;
+        }
+        double gst = querySeconds(false);
+        boolean playing = false;
+        try {
+            playing = pipeline.isPlaying();
+        } catch (RuntimeException ignored) {
+            playing = false;
+        }
+        if (playing && gst > 0.05 && gst < 1.0) {
+            if (positionResetSawLow) {
+                positionResetPending = false;
+                acceptResetAfterNanos = 0;
+                scrubClock.clear();
+                positionBaseSeconds = gst;
+                positionAnchorNanos = System.nanoTime();
+                return;
+            }
+            positionResetSawLow = true;
+            seekScheduler.schedule(this::confirmPositionReset, 400, TimeUnit.MILLISECONDS);
+            return;
+        }
+        positionResetSawLow = false;
+        if (++positionResetTries > 15) {
+            log.warn("HLS retarget position stayed at {}s", gst);
+            positionResetPending = false;
+            return;
+        }
+        pendingSeekSeconds = 0.0;
+        tryPendingSeek("retarget");
+        seekScheduler.schedule(this::confirmPositionReset, 400, TimeUnit.MILLISECONDS);
+    }
+
+    private boolean busIgnored() {
+        return System.nanoTime() < ignoreBusUntilNanos;
+    }
+
+    /** Late frames on a fresh item (large source PTS, young clock) must not be discarded. */
+    private static void disableQos(Element sink) {
+        if (sink == null) {
+            return;
+        }
+        try {
+            sink.set("qos", false);
+        } catch (RuntimeException ignored) {
+            // fakesink and some bins have no qos property
+        }
+    }
+
     public double currentPositionSeconds() {
+        // For a few seconds after a URI change, never publish the previous item's minute.
+        if (System.nanoTime() < acceptResetAfterNanos) {
+            scrubClock.clear();
+            double gst = querySeconds(false);
+            if (gst > 0.05 && gst < 1.0) {
+                return gst;
+            }
+            return 0;
+        }
+        if (positionResetPending) {
+            // Same rule after the timed window: one low sample must not clear the
+            // guard. A later read of the old minute would stick in the scrub floor.
+            scrubClock.clear();
+            double gst = querySeconds(false);
+            if (gst > 0.05 && gst < 1.0) {
+                return gst;
+            }
+            return 0;
+        }
         if (ended) {
             double dur = durationSeconds();
             return dur > 0 ? dur : positionBaseSeconds;
         }
+        maybeTrustWallClockFallback();
         double pos = scrubClock.report(rawPositionSeconds(), wallClockSeconds());
         checkPositionAtEnd(pos);
         return ended ? durationSeconds() : pos;
@@ -447,11 +628,12 @@ public final class GstHlsPipeline {
         if (ended || uri == null || paused) {
             return;
         }
+        maybeTrustWallClockFallback();
         checkPositionAtEnd(rawPositionSeconds());
     }
 
     private void checkPositionAtEnd(double pos) {
-        if (ended || uri == null || paused || !mediaClockTrusted) {
+        if (ended || uri == null || paused || !mediaClockTrusted || positionResetPending) {
             return;
         }
         double playlist = playlistDurationSeconds;
@@ -480,13 +662,15 @@ public final class GstHlsPipeline {
     private double rawPositionSeconds() {
         double playlist = playlistDurationSeconds;
         double gst = querySeconds(false);
+        if (positionResetPending) {
+            return 0;
+        }
         // Ignore GST positions past the VOD length — hlsdemux2 sometimes uses a huge media clock.
         if (gst > 0 && (playlist <= 0 || gst <= playlist + 1.0)) {
-            mediaClockTrusted = true;
+            trustMediaClock("gst-position");
             return gst;
         }
-        // Until the demux reports a real position, do not invent progress from wall-clock —
-        // that falsely advances playback-info and can trip EOS before any picture.
+        // Until trusted, do not invent progress from wall-clock (false EOS before picture).
         if (!mediaClockTrusted) {
             return 0;
         }
@@ -496,6 +680,36 @@ public final class GstHlsPipeline {
         double elapsed = (System.nanoTime() - positionAnchorNanos) / 1_000_000_000.0;
         double wall = Math.max(0, positionBaseSeconds + elapsed);
         return playlist > 0 ? Math.min(wall, playlist) : wall;
+    }
+
+    /**
+     * playbin3 on some GStreamer builds never exposes a usable POSITION (and headless
+     * fakesink may skip BUFFER probes). After first picture — or 1s PLAYING with a known
+     * VOD length — wall clock is a safe playback-info source.
+     */
+    private void maybeTrustWallClockFallback() {
+        if (mediaClockTrusted || uri == null || paused || ended) {
+            return;
+        }
+        if (presented.get()) {
+            trustMediaClock("first-picture");
+            return;
+        }
+        if (playlistDurationSeconds > 0 && startedAtNanos != 0
+                && System.nanoTime() - startedAtNanos >= 1_000_000_000L) {
+            trustMediaClock("playing-without-gst-position");
+        }
+    }
+
+    private void trustMediaClock(String reason) {
+        if (mediaClockTrusted) {
+            return;
+        }
+        mediaClockTrusted = true;
+        if (positionAnchorNanos == 0) {
+            positionAnchorNanos = System.nanoTime();
+        }
+        log.debug("HLS media clock trusted ({})", reason);
     }
 
     private void markEndedAndRefresh(String reason) {
@@ -558,6 +772,7 @@ public final class GstHlsPipeline {
         if (uri == null || !presented.compareAndSet(false, true)) {
             return;
         }
+        trustMediaClock("first-picture");
         log.info("HLS first picture");
         try {
             onPresented.run();
@@ -602,7 +817,8 @@ public final class GstHlsPipeline {
         if (seek == null || pipe == null) {
             return;
         }
-        if (seek < 0.05 && ("start".equals(reason) || reason.startsWith("retry-"))) {
+        if (seek < 0.05 && !positionResetPending
+                && ("start".equals(reason) || reason.startsWith("retry-"))) {
             pendingSeekSeconds = null;
             seekAttempts.set(0);
             cancelSeekRetry();

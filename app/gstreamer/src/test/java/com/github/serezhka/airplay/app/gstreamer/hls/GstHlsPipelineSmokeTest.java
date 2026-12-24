@@ -10,12 +10,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -48,7 +54,8 @@ class GstHlsPipelineSmokeTest {
         Assumptions.assumeTrue(Files.size(media) > 1000, "failed to generate smoke.ts");
 
         System.setProperty("airplay.gst.hls.headless", "true");
-        String uri = media.toUri().toString();
+        HttpServer http = serve(media);
+        String uri = "http://127.0.0.1:" + http.getAddress().getPort() + "/smoke.ts";
 
         GstHlsPipeline hls = new GstHlsPipeline();
         try {
@@ -72,8 +79,100 @@ class GstHlsPipelineSmokeTest {
             awaitAdvance(hls, target + 0.2, 8_000);
         } finally {
             hls.stop();
+            http.stop(0);
             System.clearProperty("airplay.gst.hls.headless");
         }
+    }
+
+    /** A second item reuses the playbin and window; the clock still moves. */
+    @Test
+    @Timeout(90)
+    void secondStartRetargetsTheSamePipeline() throws Exception {
+        Assumptions.assumeTrue(gstLaunchAvailable(), "gst-launch-1.0 not available");
+
+        Path media = temp.resolve("smoke.ts");
+        generateSmokeTs(media);
+        Assumptions.assumeTrue(Files.size(media) > 1000, "failed to generate smoke.ts");
+
+        System.setProperty("airplay.gst.hls.headless", "true");
+        HttpServer http = serve(media);
+        String uri = "http://127.0.0.1:" + http.getAddress().getPort() + "/smoke.ts";
+
+        GstHlsPipeline hls = new GstHlsPipeline();
+        try {
+            hls.start(uri, 1.0);
+            awaitPosition(hls, 0.3, 8_000);
+            assertEquals(1, hls.pipelineBuilds());
+            assertEquals(0, hls.uriRetargets());
+
+            awaitPosition(hls, 3.0, 10_000);
+            hls.pause();
+            hls.start(uri, 1.0);
+            assertEquals(1, hls.pipelineBuilds(), "item change rebuilt the playbin");
+            assertEquals(1, hls.uriRetargets());
+            assertTrue(hls.currentPositionSeconds() < 1.0,
+                    "new item kept the previous minute: reported=" + hls.currentPositionSeconds()
+                            + " pipeline=" + hls.pipelinePositionSeconds());
+            awaitPipelineBelow(hls, 2.0, 8_000);
+            awaitPosition(hls, 0.3, 12_000);
+            // An explicit seek during the reset window must be published. Hiding it
+            // makes the sender pull the new item back to 0.
+            hls.seek(2.0);
+            assertTrue(hls.currentPositionSeconds() > 1.0,
+                    "seek during item change stayed hidden, reported=" + hls.currentPositionSeconds());
+            awaitNear(hls, 2.0, 1.2, 8_000);
+        } finally {
+            hls.stop();
+            http.stop(0);
+            System.clearProperty("airplay.gst.hls.headless");
+        }
+    }
+
+    /**
+     * Serve the TS over HTTP. A {@code file:} URI makes {@code tsdemux} pull, and the
+     * continuity probe on that pad returns EOS before a program is seen. Phone playlists are HTTP push.
+     */
+    private static HttpServer serve(Path media) throws IOException {
+        byte[] body = Files.readAllBytes(media);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/smoke.ts", exchange -> {
+            int start = 0;
+            int end = body.length - 1;
+            boolean partial = false;
+            String range = exchange.getRequestHeaders().getFirst("Range");
+            if (range != null && range.startsWith("bytes=")) {
+                String spec = range.substring("bytes=".length()).split(",")[0];
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    if (dash > 0) {
+                        start = Integer.parseInt(spec.substring(0, dash));
+                    }
+                    if (dash + 1 < spec.length()) {
+                        end = Integer.parseInt(spec.substring(dash + 1));
+                    }
+                    partial = true;
+                }
+            }
+            start = Math.max(0, Math.min(start, body.length));
+            end = Math.max(start - 1, Math.min(end, body.length - 1));
+            int len = end >= start ? end - start + 1 : 0;
+            exchange.getResponseHeaders().set("Content-Type", "video/mp2t");
+            exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+            if (partial) {
+                exchange.getResponseHeaders().set("Content-Range",
+                        "bytes " + start + "-" + end + "/" + body.length);
+                exchange.sendResponseHeaders(206, len);
+            } else {
+                exchange.sendResponseHeaders(200, len);
+            }
+            try (OutputStream out = exchange.getResponseBody()) {
+                if (len > 0) {
+                    out.write(body, start, len);
+                }
+            }
+        });
+        server.start();
+        return server;
     }
 
     private static boolean gstLaunchAvailable() {
@@ -127,6 +226,18 @@ class GstHlsPipelineSmokeTest {
         boolean finished = p.waitFor(45, TimeUnit.SECONDS);
         Assumptions.assumeTrue(finished && p.exitValue() == 0,
                 "gst-launch failed generating smoke.ts: " + output);
+    }
+
+    private static void awaitPipelineBelow(GstHlsPipeline hls, double max, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            double pos = hls.pipelinePositionSeconds();
+            if (pos > 0 && pos < max) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        assertTrue(false, "playbin did not rewind below " + max + ", last=" + hls.pipelinePositionSeconds());
     }
 
     private static void awaitPosition(GstHlsPipeline hls, double min, long timeoutMs) throws InterruptedException {

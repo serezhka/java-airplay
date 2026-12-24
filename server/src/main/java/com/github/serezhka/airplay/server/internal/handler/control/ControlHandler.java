@@ -6,7 +6,9 @@ import com.dd.plist.PropertyListParser;
 import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.protocol.media.VideoStreamInfo;
 import com.github.serezhka.airplay.server.AirPlayConfig;
+import com.github.serezhka.airplay.server.NowPlayingArtwork;
 import com.github.serezhka.airplay.server.Playback;
+import com.github.serezhka.airplay.server.internal.handler.audio.AudioRtpInfo;
 import com.github.serezhka.airplay.server.internal.handler.session.Session;
 import com.github.serezhka.airplay.server.internal.handler.session.SessionManager;
 import com.github.serezhka.airplay.server.internal.handler.util.AirPlayVolume;
@@ -19,15 +21,42 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.socket.ServerSocketChannel;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.rtsp.*;
+import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.handler.timeout.IdleStateHandler;
+import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
 public class ControlHandler extends ChannelInboundHandlerAdapter {
+
+    /**
+     * RTSP control channel that completed AUDIO/VIDEO SETUP. Drop cleanup + idle
+     * watchdog only apply to these (not reverse-event / playlist HTTP).
+     */
+    private static final AttributeKey<String> BOUND_SESSION_ID =
+            AttributeKey.valueOf("airplay.boundSessionId");
+
+    /**
+     * Close half-open phone TCP when SETUP finished but media is gone and RTSP is silent.
+     * Must not fire during active mirror/Music: control can be quiet for minutes while
+     * UDP video/audio continues.
+     */
+    private static final String SESSION_IDLE_HANDLER = "airplaySessionIdle";
+    private static final int SESSION_IDLE_SECONDS = 120;
+
+    /** Bumped on each mirror VIDEO SETUP so a leftover socket cannot hide the new picture. */
+    private final AtomicInteger mirrorEpoch = new AtomicInteger();
+    /** After audio-only TEARDOWN, end presentation unless SETUP returns quickly (next track). */
+    private static final int AUDIO_ONLY_END_DELAY_SECONDS = 3;
 
     private final SessionManager sessionManager;
     private final HlsFcupService hlsFcupService;
@@ -36,6 +65,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
     private final ControlResponses responses;
     private final AirPlayConfig airPlayConfig;
     private final Playback airPlayConsumer;
+    private final AtomicReference<ScheduledFuture<?>> audioOnlyEndFuture = new AtomicReference<>();
 
     public ControlHandler(SessionManager sessionManager,
                           HlsFcupService hlsFcupService,
@@ -48,7 +78,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         this.airPlayConsumer = airPlayConsumer;
         this.responses = new ControlResponses(airPlayConsumer, () -> pendingRequestBody);
         this.hlsPlaylistHttp = new HlsPlaylistHttp(
-                sessionManager, hlsFcupService, hlsSession, airPlayConsumer, responses);
+                sessionManager, hlsFcupService, hlsSession, airPlayConsumer, responses, airPlayConfig);
     }
 
     @Override
@@ -60,13 +90,48 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 log.info("Reverse event channel closed, stopping HLS session {}", session.getId());
                 hlsSession.stopHlsPlayback(session);
                 if (!anySessionHasHls()) {
-                    stopLeftoverMirrorVideo("reverse event closed");
+                    // A video server still running is the mirror the sender just resumed.
+                    // Stopping it here drops the picture while that session stays up.
                     maybeEndPresentationAfterHlsIdle("reverse event closed");
                 }
             }
             reverse.entrySet().removeIf(entry -> entry.getValue() == ctx);
         }
+        cleanupBoundControlChannel(ctx, "control channel inactive");
         super.channelInactive(ctx);
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        if (evt instanceof IdleStateEvent && ctx.channel().hasAttr(BOUND_SESSION_ID)) {
+            String sessionId = ctx.channel().attr(BOUND_SESSION_ID).get();
+            Session session = sessionManager.findSession(sessionId);
+            if (session != null && sessionHasLiveMedia(session)) {
+                log.debug("RTSP idle ignored — media still live session={}", sessionId);
+                return;
+            }
+            log.info("RTSP session idle {}s — closing half-open control {} session={}",
+                    SESSION_IDLE_SECONDS, ctx.channel().remoteAddress(), sessionId);
+            ctx.close();
+            return;
+        }
+        super.userEventTriggered(ctx, evt);
+    }
+
+    private static boolean sessionHasLiveMedia(Session session) {
+        try {
+            if (session.getVideoServer() != null && session.getVideoServer().isRunning()) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (session.getAudioServer() != null && session.getAudioServer().isRunning()) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return session.getHlsPlaylistState() != null;
     }
 
     private byte[] pendingRequestBody = new byte[0];
@@ -220,19 +285,36 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         if (mediaStreamInfo.isPresent()) {
             switch (mediaStreamInfo.get().getStreamType()) {
                 case AUDIO -> {
-                    airPlayConsumer.onAudioFormat((AudioStreamInfo) mediaStreamInfo.get());
-                    session.getAudioServer().start(airPlayConsumer);
+                    cancelAudioOnlyPresentationEnd();
+                    // Music and mirror use different RTSP session ids — stop foreign audio UDP first.
+                    stopForeignAudio(session.getId());
+                    // A second AUDIO SETUP on this session must not leave the previous UDP port feeding.
+                    stopSessionAudio(session, "audio SETUP");
+                    AudioStreamInfo audioInfo = (AudioStreamInfo) mediaStreamInfo.get();
+                    session.getAudioServer().compressionType(audioInfo.getCompressionType());
+                    airPlayConsumer.onAudioFormat(audioInfo);
                     session.getAudioControlServer().start();
-                    log.info("SESSION mode=AUDIO session={} audioPort={} controlPort={}",
+                    session.getAudioServer().start(airPlayConsumer);
+                    bindControlSession(ctx, session.getId());
+                    log.info("SESSION mode=AUDIO session={} audioPort={} controlPort={} {}",
                             session.getId(),
                             session.getAudioServer().getPort(),
-                            session.getAudioControlServer().getPort());
+                            session.getAudioControlServer().getPort(),
+                            audioInfo);
                     var setup = PropertyListUtil.prepareSetupAudioResponse(session.getAudioServer().getPort(),
                             session.getAudioControlServer().getPort());
                     response.content().writeBytes(setup);
                 }
                 case VIDEO -> {
+                    cancelAudioOnlyPresentationEnd();
                     sessionManager.markScreenMirrorSeen();
+                    int epoch = mirrorEpoch.incrementAndGet();
+                    // Do not stop Music audio here. The sender pauses the track if that
+                    // port dies before mirror audio SETUP replaces it.
+                    // Previous mirror TCP (other session, or a restart of this one) must not
+                    // keep painting after this SETUP. Its socket close is a stale epoch.
+                    stopForeignVideo(session.getId());
+                    stopSessionVideo(session);
                     airPlayConsumer.onVideoFormat((VideoStreamInfo) mediaStreamInfo.get());
                     // MSE: wait for Chromium /control before advertising the video port so the
                     // phone does not push into a black window. Pairing is already done.
@@ -241,7 +323,8 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
-                    session.getVideoServer().start(airPlayConsumer);
+                    session.getVideoServer().start(airPlayConsumer, epoch, mirrorEpoch::get);
+                    bindControlSession(ctx, session.getId());
                     log.info("SESSION mode=MIRROR session={} videoPort={}",
                             session.getId(), session.getVideoServer().getPort());
                     var setup = PropertyListUtil.prepareSetupVideoResponse(session.getVideoServer().getPort(),
@@ -251,6 +334,14 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
             }
         }
         responses.sendResponse(ctx, request, response);
+    }
+
+    private void bindControlSession(ChannelHandlerContext ctx, String sessionId) {
+        ctx.channel().attr(BOUND_SESSION_ID).set(sessionId);
+        if (ctx.pipeline().get(SESSION_IDLE_HANDLER) == null) {
+            ctx.pipeline().addFirst(SESSION_IDLE_HANDLER,
+                    new IdleStateHandler(0, 0, SESSION_IDLE_SECONDS, TimeUnit.SECONDS));
+        }
     }
 
     private void handleRtspFeedback(ChannelHandlerContext ctx, FullHttpRequest request) {
@@ -287,6 +378,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void handleRtspRecord(ChannelHandlerContext ctx, FullHttpRequest request) {
+        applyAudioRtpInfoFlush(request, "RTSP RECORD");
         var response = responses.createRtspResponse(request);
         response.headers().add("Audio-Latency", "11025");
         response.headers().add("Audio-Jack-Status", "connected; type=analog");
@@ -309,6 +401,12 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                     }
                 }
             }
+        } else if (NowPlayingArtwork.isArtworkContentType(contentType) && request.content().isReadable()) {
+            byte[] bytes = ByteBufUtil.getBytes(request.content());
+            if (bytes.length > 0) {
+                airPlayConsumer.onArtwork(new NowPlayingArtwork(contentType, bytes));
+                log.debug("RTSP artwork {} bytes contentType={}", bytes.length, contentType);
+            }
         }
         var response = responses.createRtspResponse(request);
         response.headers().add("Audio-Jack-Status", "connected; type=analog");
@@ -316,8 +414,23 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void handleRtspFlush(ChannelHandlerContext ctx, FullHttpRequest request) {
+        applyAudioRtpInfoFlush(request, "RTSP FLUSH");
         var response = responses.createRtspResponse(request);
         responses.sendResponse(ctx, request, response);
+    }
+
+    private void applyAudioRtpInfoFlush(FullHttpRequest request, String reason) {
+        try {
+            Session session = resolveSession(request);
+            if (session.getAudioServer() == null || !session.getAudioServer().isRunning()) {
+                return;
+            }
+            AudioRtpInfo info = AudioRtpInfo.parse(request.headers().get("RTP-Info"));
+            session.getAudioServer().flushReorder(info);
+            log.debug("{}: audio RTP flush {} session={}", reason, info, session.getId());
+        } catch (Exception e) {
+            log.debug("{} audio flush ignored: {}", reason, e.toString());
+        }
     }
 
     private void handleRtspTeardown(ChannelHandlerContext ctx, FullHttpRequest request) throws Exception {
@@ -326,9 +439,10 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         if (mediaStreamInfo.isPresent()) {
             switch (mediaStreamInfo.get().getStreamType()) {
                 case AUDIO -> {
+                    // Music track boundaries often TEARDOWN+SETUP quickly — keep player briefly.
                     airPlayConsumer.onAudioSrcDisconnect();
-                    session.getAudioServer().stop();
-                    session.getAudioControlServer().stop();
+                    stopSessionAudio(session, "RTSP TEARDOWN audio");
+                    scheduleAudioOnlyPresentationEnd(session.getId());
                 }
                 case VIDEO -> {
                     airPlayConsumer.onVideoSrcDisconnect();
@@ -337,26 +451,95 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                             PresentationEndPolicy.afterVideoTeardown(anySessionHasHls()),
                             "RTSP TEARDOWN (video)",
                             session.getId());
+                    clearBoundIfSessionIdle(ctx, session);
                 }
             }
         } else {
-            airPlayConsumer.onAudioSrcDisconnect();
             airPlayConsumer.onVideoSrcDisconnect();
-            session.getAudioServer().stop();
-            session.getAudioControlServer().stop();
-            session.getVideoServer().stop();
+            stopSessionAudio(session, "RTSP TEARDOWN full");
+            // Another session may already be carrying mirror audio. Disconnecting the
+            // player here stops that codec and the sender shows a pause.
+            if (!anyAudioServerRunning()) {
+                airPlayConsumer.onAudioSrcDisconnect();
+            }
+            try {
+                if (session.getVideoServer() != null) {
+                    session.getVideoServer().stop();
+                }
+            } catch (Exception e) {
+                log.debug("Video stop on full TEARDOWN ignored: {}", e.toString());
+            }
             // Full session teardown only — stream-specific TEARDOWN must not stop HLS.
             if (session.getHlsPlaylistState() != null) {
                 log.info("RTSP TEARDOWN (full): stopping HLS session {}", session.getId());
                 hlsSession.stopHlsPlayback(session);
             }
             applyPresentationEnd(
-                    PresentationEndPolicy.afterFullTeardown(anySessionHasHls()),
+                    PresentationEndPolicy.afterFullTeardown(anySessionHasHls(), anyVideoServerRunning()),
                     "RTSP TEARDOWN (full)",
                     session.getId());
+            ctx.channel().attr(BOUND_SESSION_ID).set(null);
+            sessionManager.removeSession(session.getId());
         }
         var response = responses.createRtspResponse(request);
         responses.sendResponse(ctx, request, response);
+    }
+
+    private void clearBoundIfSessionIdle(ChannelHandlerContext ctx, Session session) {
+        boolean audio = false;
+        boolean video = false;
+        try {
+            audio = session.getAudioServer() != null && session.getAudioServer().isRunning();
+        } catch (Exception ignored) {
+        }
+        try {
+            video = session.getVideoServer() != null && session.getVideoServer().isRunning();
+        } catch (Exception ignored) {
+        }
+        if (!audio && !video && session.getHlsPlaylistState() == null) {
+            ctx.channel().attr(BOUND_SESSION_ID).set(null);
+        }
+    }
+
+    private void cancelAudioOnlyPresentationEnd() {
+        ScheduledFuture<?> future = audioOnlyEndFuture.getAndSet(null);
+        if (future != null) {
+            future.cancel(false);
+        }
+    }
+
+    /**
+     * Phone Music often TEARDOWN+SETUP within a second. If nothing returns and there is
+     * no mirror/HLS, close the player so Chromium does not hang after disconnect.
+     */
+    private void scheduleAudioOnlyPresentationEnd(String sessionId) {
+        cancelAudioOnlyPresentationEnd();
+        if (anyVideoServerRunning() || anySessionHasHls()) {
+            return;
+        }
+        ScheduledFuture<?> future = GlobalEventExecutor.INSTANCE.schedule(() -> {
+            audioOnlyEndFuture.set(null);
+            boolean audio = anyAudioServerRunning();
+            boolean video = anyVideoServerRunning();
+            boolean hls = anySessionHasHls();
+            applyPresentationEnd(
+                    PresentationEndPolicy.afterAudioOnlyIdle(audio, video, hls),
+                    "audio-only idle after TEARDOWN",
+                    sessionId);
+        }, AUDIO_ONLY_END_DELAY_SECONDS, TimeUnit.SECONDS);
+        audioOnlyEndFuture.set(future);
+    }
+
+    private boolean anyAudioServerRunning() {
+        for (Session s : sessionManager.allSessions()) {
+            try {
+                if (s.getAudioServer() != null && s.getAudioServer().isRunning()) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
     }
 
     private void handleRtspAudioMode(ChannelHandlerContext ctx, FullHttpRequest request) {
@@ -495,6 +678,10 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 // this rate=0 locally; playing has to follow it.
                 log.debug("rate=0 during scrub gesture session={}", session.getId());
                 hlsSession.reannounceAfterScrubRateZero(session);
+            } else if (hls != null && hls.isAwaitingPresentation()) {
+                // rate=0 before the first frame of this item is not a user pause.
+                // Pausing here stops the retargeted pipeline from ever producing that frame.
+                log.debug("Ignoring rate=0 until the picture session={}", session.getId());
             } else if (hls != null) {
                 hls.armRateZero();
                 // Freeze the picture now; formal paused (playbackRate=0 + reverse event) still
@@ -515,11 +702,11 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
             if (wasPaused) {
                 airPlayConsumer.onResume();
             }
-            // rate=1 can arrive before the first frame; wait for the picture callback.
-            if (hls == null || !hls.isAwaitingPresentation()) {
-                hlsFcupService.sendPlaybackStateEvent(session, "playing");
-            } else {
+            // rate=1 before the first frame, and before mediadata exists, stays on loading.
+            if (hls != null && (hls.isAwaitingPresentation() || !hls.isPlaybackStarted())) {
                 log.debug("Holding playing until the picture session={}", session.getId());
+            } else {
+                hlsFcupService.sendPlaybackStateEvent(session, "playing");
             }
         }
 
@@ -566,9 +753,9 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         var session = resolveSession(request);
         log.info("SESSION mode=STOP path={} session={}", path, session.getId());
         hlsSession.stopHlsPlayback(session);
-        // Failed / aborted HLS often never called stopMirrorVideoIfRunning (no mediadata).
+        // Do not stop a running video server: after the item ends the sender resumes
+        // mirror on that socket. End of presentation still closes leftover sockets.
         if (!anySessionHasHls()) {
-            stopLeftoverMirrorVideo("http " + path);
             maybeEndPresentationAfterHlsIdle("http " + path);
         }
         var response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
@@ -698,8 +885,36 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         log.info("{}: ending presentation{}",
                 reason,
                 sessionId == null ? "" : " session=" + sessionId);
+        // A newer mirror session can replace the picture without stopping the previous
+        // TCP accept thread. End of presentation must close every leftover mirror socket
+        // or the last frame stays on screen after the phone is gone.
+        stopLeftoverMirrorVideo(reason);
         sessionManager.clearScreenMirrorSeen();
+        try {
+            airPlayConsumer.clearArtwork();
+        } catch (Exception e) {
+            log.debug("clearArtwork on presentation end ignored: {}", e.toString());
+        }
         airPlayConsumer.onPresentationEnded();
+    }
+
+    private void stopForeignVideo(String keepSessionId) {
+        for (Session s : sessionManager.allSessions()) {
+            if (keepSessionId != null && keepSessionId.equals(s.getId())) {
+                continue;
+            }
+            stopSessionVideo(s);
+        }
+    }
+
+    private void stopSessionVideo(Session session) {
+        try {
+            if (session.getVideoServer() != null && session.getVideoServer().isRunning()) {
+                session.getVideoServer().stop();
+            }
+        } catch (Exception e) {
+            log.debug("Video stop ignored: {}", e.toString());
+        }
     }
 
     private void stopLeftoverMirrorVideo(String reason) {
@@ -722,5 +937,103 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
                 log.debug("Mirror disconnect after {} ignored: {}", reason, e.toString());
             }
         }
+    }
+
+    /**
+     * Stop audio UDP on every session except {@code keepSessionId}. Music and mirror use
+     * different RTSP ids; without this, old ALAC ports keep feeding under AAC-ELD.
+     */
+    private void stopForeignAudio(String keepSessionId) {
+        boolean any = false;
+        for (Session s : sessionManager.allSessions()) {
+            if (keepSessionId != null && keepSessionId.equals(s.getId())) {
+                continue;
+            }
+            if (stopSessionAudio(s, "foreign")) {
+                any = true;
+            }
+        }
+        if (any) {
+            log.info("Stopped foreign audio (keep session={})", keepSessionId);
+            try {
+                airPlayConsumer.onAudioSrcDisconnect();
+            } catch (Exception e) {
+                log.debug("Foreign audio disconnect ignored: {}", e.toString());
+            }
+        }
+    }
+
+    /** @return true if an audio data server was running and stopped */
+    private boolean stopSessionAudio(Session session, String reason) {
+        boolean stopped = false;
+        try {
+            if (session.getAudioServer() != null && session.getAudioServer().isRunning()) {
+                session.getAudioServer().stop();
+                stopped = true;
+            }
+        } catch (Exception e) {
+            log.debug("Audio stop ({}) ignored: {}", reason, e.toString());
+        }
+        try {
+            if (session.getAudioControlServer() != null) {
+                session.getAudioControlServer().stop();
+            }
+        } catch (Exception e) {
+            log.debug("Audio control stop ({}) ignored: {}", reason, e.toString());
+        }
+        return stopped;
+    }
+
+    /**
+     * Phone dropped the RTSP TCP that had completed SETUP (force-quit / Wi-Fi) without
+     * TEARDOWN — stop that session's A/V and free the receiver for reconnect.
+     */
+    private void cleanupBoundControlChannel(ChannelHandlerContext ctx, String reason) {
+        String sessionId = ctx.channel().attr(BOUND_SESSION_ID).getAndSet(null);
+        if (sessionId == null) {
+            return;
+        }
+        Session session = sessionManager.findSession(sessionId);
+        if (session == null) {
+            return;
+        }
+        log.info("{}: cleaning session {}", reason, sessionId);
+        boolean hadAudio = stopSessionAudio(session, reason);
+        boolean hadVideo = false;
+        try {
+            if (session.getVideoServer() != null && session.getVideoServer().isRunning()) {
+                hadVideo = true;
+                session.getVideoServer().stop();
+            }
+        } catch (Exception e) {
+            log.debug("Video stop on {}: {}", reason, e.toString());
+        }
+        if (session.getHlsPlaylistState() != null) {
+            try {
+                hlsSession.stopHlsPlayback(session);
+            } catch (Exception e) {
+                log.debug("HLS stop on {}: {}", reason, e.toString());
+            }
+        }
+        if (hadAudio) {
+            try {
+                airPlayConsumer.onAudioSrcDisconnect();
+            } catch (Exception e) {
+                log.debug("Audio disconnect on {}: {}", reason, e.toString());
+            }
+        }
+        if (hadVideo) {
+            try {
+                airPlayConsumer.onVideoSrcDisconnect();
+            } catch (Exception e) {
+                log.debug("Video disconnect on {}: {}", reason, e.toString());
+            }
+        }
+        sessionManager.removeSession(sessionId);
+        applyPresentationEnd(
+                PresentationEndPolicy.afterControlChannelDrop(
+                        anySessionHasHls(), anyVideoServerRunning()),
+                reason,
+                sessionId);
     }
 }

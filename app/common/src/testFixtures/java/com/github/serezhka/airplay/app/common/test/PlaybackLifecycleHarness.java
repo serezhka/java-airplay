@@ -52,6 +52,7 @@ public final class PlaybackLifecycleHarness {
             assertTrue(probe.audioAlive().getAsBoolean(), "audio sink never became alive");
         } finally {
             player.onAudioSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(probe.audioAlive().getAsBoolean(), "audio still alive after disconnect");
     }
@@ -92,6 +93,7 @@ public final class PlaybackLifecycleHarness {
                     "audio sink never alive for " + format.getCompressionType());
         } finally {
             player.onAudioSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(probe.audioAlive().getAsBoolean(), "audio still alive after disconnect");
     }
@@ -103,7 +105,7 @@ public final class PlaybackLifecycleHarness {
             player.onVideoFormat(new VideoStreamInfo("audio-reconnect"));
             player.onAudioFormat(PlaybackFixture.aacLcStreamInfo());
 
-            Thread video = feedVideoAsync(player, 50, "av-reconnect-video");
+            Thread video = feedVideoAsync(player, PlaybackFixture.WATCH_FRAMES, "av-reconnect-video");
             PlaybackFixture.playAacLc(player);
             assertTrue(probe.videoAlive().getAsBoolean(), "video died while first audio burst ran");
             assertTrue(probe.audioAlive().getAsBoolean(), "first audio sink never alive");
@@ -120,6 +122,7 @@ public final class PlaybackLifecycleHarness {
         } finally {
             player.onAudioSrcDisconnect();
             player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
         }
         assertFalse(probe.audioAlive().getAsBoolean());
         assertFalse(probe.videoAlive().getAsBoolean());
@@ -141,11 +144,12 @@ public final class PlaybackLifecycleHarness {
         Playback player = probe.player();
         player.onVideoFormat(new VideoStreamInfo("double-disconnect"));
         player.onAudioFormat(PlaybackFixture.aacLcStreamInfo());
-        PlaybackFixture.playVideo(player, 10);
+        PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
         player.onVideoSrcDisconnect();
         player.onVideoSrcDisconnect();
         player.onAudioSrcDisconnect();
         player.onAudioSrcDisconnect();
+        player.onPresentationEnded();
         assertFalse(probe.videoAlive().getAsBoolean());
         assertFalse(probe.audioAlive().getAsBoolean());
     }
@@ -157,7 +161,6 @@ public final class PlaybackLifecycleHarness {
     public static void hlsVolumeStopMidPlayThenMirror(Probe probe, Path hlsDir, String headlessProperty)
             throws Exception {
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
-        System.setProperty(headlessProperty, "true");
         Playback player = probe.player();
         CountDownLatch presentedLatch = new CountDownLatch(1);
         player.setObserver(new Playback.Observer() {
@@ -179,9 +182,10 @@ public final class PlaybackLifecycleHarness {
 
             boolean presented = presentedLatch.await(20, TimeUnit.SECONDS);
             PlaybackFixture.awaitTrue(probe.hlsActive(), 10_000, "HLS never became active");
-            PlaybackFixture.awaitPosition(probe.position(), 0.3, 20_000);
-            assertTrue(presented || probe.position().getAsDouble() >= 0.3,
-                    "onPresented never fired and clock did not advance");
+            PlaybackFixture.awaitPosition(probe.position(), 3.0, 25_000);
+            assertTrue(presented, "HLS never showed a picture");
+            assertTrue(probe.position().getAsDouble() >= 3.0,
+                    "HLS clock did not advance");
 
             player.onVolume(0.2);
             assertEquals(0.2, player.volume(), 1e-6);
@@ -195,12 +199,12 @@ public final class PlaybackLifecycleHarness {
             assertEquals(0.0, player.info().duration(), 0.01);
 
             player.onVideoFormat(new VideoStreamInfo("post-hls-midstop"));
-            PlaybackFixture.playVideo(player, 20);
+            PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(probe.videoAlive().getAsBoolean(), "mirror did not start after mid-play HLS stop");
         } finally {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
-            System.clearProperty(headlessProperty);
+            player.onPresentationEnded();
             deleteQuietly(hlsDir);
         }
     }
@@ -212,7 +216,6 @@ public final class PlaybackLifecycleHarness {
     public static void mirrorTearsActiveHls(Probe probe, Path hlsDir, String headlessProperty)
             throws Exception {
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
-        System.setProperty(headlessProperty, "true");
         Playback player = probe.player();
         try {
             PlaybackFixture.HlsFixture hls = PlaybackFixture.generateHlsPlaylist(hlsDir, 12);
@@ -220,17 +223,17 @@ public final class PlaybackLifecycleHarness {
             player.onPlaylistContent(hls.playlistUri(),
                     "#EXTM3U\n#EXTINF:12.0,\nsmoke.ts\n#EXT-X-ENDLIST\n");
             PlaybackFixture.awaitTrue(probe.hlsActive(), 10_000, "HLS never became active");
-            PlaybackFixture.awaitPosition(probe.position(), 0.2, 20_000);
+            PlaybackFixture.awaitPosition(probe.position(), 3.0, 25_000);
 
             player.onVideoFormat(new VideoStreamInfo("tear-hls"));
             PlaybackFixture.awaitTrue(() -> !probe.hlsActive().getAsBoolean(), 10_000,
                     "HLS still active after onVideoFormat");
-            PlaybackFixture.playVideo(player, 15);
+            PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(probe.videoAlive().getAsBoolean(), "mirror never started after tearing HLS");
         } finally {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();
-            System.clearProperty(headlessProperty);
+            player.onPresentationEnded();
             deleteQuietly(hlsDir);
         }
     }

@@ -10,6 +10,7 @@ import com.github.serezhka.airplay.server.internal.handler.session.Session;
 import com.github.serezhka.airplay.server.internal.handler.session.SessionManager;
 import com.github.serezhka.airplay.server.internal.handler.util.AirPlayVolume;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.FullHttpRequest;
@@ -130,6 +131,48 @@ class ControlHandlerPlaybackWiringTest {
     }
 
     @Test
+    void httpStopLeavesRunningMirrorVideoUp() throws Exception {
+        sessions.markScreenMirrorSeen();
+        Session session = sessions.getSession(SESSION);
+        session.getVideoServer().start(playback, 1, () -> 1);
+        try {
+            seedHlsStarted();
+            playback.clearEvents();
+            postHttp("/stop");
+            assertTrue(session.getVideoServer().isRunning(),
+                    "/stop must leave the resumed mirror socket accepting");
+            assertFalse(playback.events().contains("videoDisconnect"),
+                    "/stop must not disconnect the picture while mirror video is still up");
+            assertTrue(playback.eventsContainInOrder("playlistRemoved"));
+            assertFalse(playback.events().contains("presentationEnded"));
+        } finally {
+            session.getVideoServer().stop();
+        }
+    }
+
+    @Test
+    void reverseEventCloseLeavesRunningMirrorVideoUp() throws Exception {
+        sessions.markScreenMirrorSeen();
+        Session session = sessions.getSession(SESSION);
+        session.getVideoServer().start(playback, 1, () -> 1);
+        try {
+            seedHlsStarted();
+            ChannelHandlerContext ctx = channel.pipeline().context(ControlHandler.class);
+            session.getReverseContexts().put("event", ctx);
+            playback.clearEvents();
+            channel.close().syncUninterruptibly();
+            assertTrue(session.getVideoServer().isRunning(),
+                    "reverse /event close must leave the resumed mirror socket accepting");
+            assertFalse(playback.events().contains("videoDisconnect"));
+            assertTrue(playback.eventsContainInOrder("playlistRemoved"));
+            assertFalse(playback.events().contains("presentationEnded"));
+        } finally {
+            session.getReverseContexts().remove("event");
+            session.getVideoServer().stop();
+        }
+    }
+
+    @Test
     void youtubeOnlyStopEndsPresentation() {
         // No prior VIDEO SETUP → screenMirrorSeen=false (YouTube cast from the app).
         seedHlsStarted();
@@ -241,11 +284,65 @@ class ControlHandlerPlaybackWiringTest {
     }
 
     @Test
-    void rtspTeardownAudioDisconnectsAudioOnly() throws Exception {
+    void rtspTeardownAudioOnlyMusicKeepsPresentation() throws Exception {
         writeInbound(rtspTeardownWithStream(AirPlayStreamType.AUDIO_REALTIME));
         assertTrue(playback.eventsContainInOrder("audioDisconnect"));
         assertFalse(playback.events().contains("videoDisconnect"));
+        // Next Music track often SETUP on the same control TCP — keep Chromium.
         assertFalse(playback.events().contains("presentationEnded"));
+    }
+
+    @Test
+    void rtspTeardownAudioWhileHlsKeepsPresentation() throws Exception {
+        seedHlsStarted();
+        writeInbound(rtspTeardownWithStream(AirPlayStreamType.AUDIO_REALTIME));
+        assertTrue(playback.eventsContainInOrder("audioDisconnect"));
+        assertFalse(playback.events().contains("presentationEnded"));
+    }
+
+    @Test
+    void controlChannelDropAfterBoundSessionEndsPresentation() {
+        sessions.getSession(SESSION);
+        // Same pooled name as ControlHandler.BOUND_SESSION_ID.
+        channel.attr(io.netty.util.AttributeKey.<String>valueOf("airplay.boundSessionId")).set(SESSION);
+        channel.close().syncUninterruptibly();
+        channel.checkException();
+        assertNull(sessions.findSession(SESSION));
+        assertTrue(playback.eventsContainInOrder("presentationEnded"));
+    }
+
+    @Test
+    void videoSetupKeepsMusicAudioUntilMirrorAudioReplacesIt() throws Exception {
+        Session music = sessions.getSession("music-session");
+        music.getAudioServer().start(playback);
+        Session mirror = null;
+        try {
+            assertTrue(music.getAudioServer().isRunning());
+            // EmbeddedChannel has no parent socket, so the video SETUP response NPEs
+            // after the session decision. The audio port must already have been left up.
+            try {
+                channel.writeInbound(rtspSetup("mirror-session", AirPlayStreamType.SCREEN));
+                channel.checkException();
+            } catch (NullPointerException expected) {
+                assertTrue(String.valueOf(expected.getMessage()).contains("parent")
+                        || expected.getMessage() == null);
+            }
+            mirror = sessions.getSession("mirror-session");
+            assertTrue(music.getAudioServer().isRunning(), "mirror video stopped Music audio");
+            assertFalse(playback.events().contains("audioDisconnect"));
+
+            writeInbound(rtspSetup("mirror-session", AirPlayStreamType.AUDIO_REALTIME));
+            assertFalse(music.getAudioServer().isRunning(), "mirror audio left Music port open");
+            assertTrue(playback.eventsContainInOrder("audioDisconnect", "audioFormat"));
+        } finally {
+            music.getAudioServer().stop();
+            music.getAudioControlServer().stop();
+            if (mirror != null) {
+                mirror.getVideoServer().stop();
+                mirror.getAudioServer().stop();
+                mirror.getAudioControlServer().stop();
+            }
+        }
     }
 
     @Test
@@ -266,6 +363,28 @@ class ControlHandlerPlaybackWiringTest {
         assertTrue(playback.eventsContainInOrder("playlistRemoved"));
         assertTrue(playback.eventsContainInOrder("presentationEnded"));
         assertNull(sessions.getSession(SESSION).getHlsPlaylistState());
+    }
+
+    private FullHttpRequest rtspSetup(String sessionId, int streamType) throws Exception {
+        NSDictionary stream = new NSDictionary();
+        stream.put("type", streamType);
+        if (streamType == AirPlayStreamType.AUDIO_REALTIME) {
+            stream.put("ct", 2);
+            stream.put("spf", 352);
+            stream.put("audioFormat", 0x40000);
+        }
+        NSArray streams = new NSArray(1);
+        streams.setValue(0, stream);
+        NSDictionary setup = new NSDictionary();
+        setup.put("streams", streams);
+        byte[] body = BinaryPropertyListWriter.writeToArray(setup);
+        FullHttpRequest req = new DefaultFullHttpRequest(
+                RtspVersions.RTSP_1_0, RtspMethods.SETUP, "/",
+                Unpooled.wrappedBuffer(body));
+        req.headers().set("Active-Remote", sessionId);
+        req.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/x-apple-binary-plist");
+        req.headers().set(HttpHeaderNames.CONTENT_LENGTH, body.length);
+        return req;
     }
 
     private FullHttpRequest rtspTeardownWithStream(int streamType) throws Exception {

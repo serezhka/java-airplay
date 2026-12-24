@@ -3,6 +3,7 @@ package com.github.serezhka.airplay.app.mse;
 import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.protocol.media.EndListDuration;
 import com.github.serezhka.airplay.protocol.media.VideoStreamInfo;
+import com.github.serezhka.airplay.server.NowPlayingArtwork;
 import com.github.serezhka.airplay.server.Playback;
 import lombok.extern.slf4j.Slf4j;
 
@@ -32,6 +33,7 @@ public class MsePlayer implements Playback, AutoCloseable {
 
     /** Same ASC as iOS AirPlay mirror / GStreamer aac-eld ({@code codec_data=f8e85000}). */
     private static final byte[] ASC_ELD_44100_2 = hex("f8e85000");
+    private static final byte[] ASC_ELD_48000_2 = hex("f8e65000");
     private static final byte[] ASC_LC_44100_2 = hex("1210");
 
     private static final String[] ASSETS = {
@@ -71,7 +73,9 @@ public class MsePlayer implements Playback, AutoCloseable {
     private volatile boolean browserFailed;
     private volatile Observer observer = Observer.NONE;
     private volatile AudioStreamInfo.CompressionType audioCompressionType;
+    private volatile AudioStreamInfo lastAudioFormat;
     private volatile boolean audioConfigured;
+    private volatile long lastAudioDiscontinuityNanos;
 
     public MsePlayer() {
         this(60);
@@ -89,6 +93,7 @@ public class MsePlayer implements Playback, AutoCloseable {
             media = new MseMediaServer();
             media.start(assets);
             media.setOnEnded(() -> observer.onEnded());
+            media.setOnPresented(() -> observer.onPresented());
             chromium = new ChromiumHost(media.pageUrl());
             browserAvailable = chromium.browserAvailable();
             if (!browserAvailable) {
@@ -267,30 +272,65 @@ public class MsePlayer implements Playback, AutoCloseable {
     @Override
     public void onAudioFormat(AudioStreamInfo audioStreamInfo) {
         audioConfigured = false;
+        lastAudioFormat = audioStreamInfo;
         audioCompressionType = audioStreamInfo == null ? null : audioStreamInfo.getCompressionType();
         if (audioCompressionType == null) {
             return;
         }
         ensureBrowserAsync();
-        int rate = sampleRate(audioStreamInfo);
-        int ch = channels(audioStreamInfo);
-        switch (audioCompressionType) {
+        applyAudioConfigure(audioStreamInfo, audioCompressionType, false);
+    }
+
+    @Override
+    public void onAudioDiscontinuity() {
+        AudioStreamInfo info = lastAudioFormat;
+        AudioStreamInfo.CompressionType type = audioCompressionType;
+        if (info == null || type == null || !audioConfigured) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - lastAudioDiscontinuityNanos < 500_000_000L) {
+            return;
+        }
+        lastAudioDiscontinuityNanos = now;
+        log.debug("MSE audio discontinuity — reopening {} decoder", type);
+        applyAudioConfigure(info, type, true);
+    }
+
+    private void applyAudioConfigure(AudioStreamInfo info, AudioStreamInfo.CompressionType type,
+                                     boolean reopen) {
+        int rate = sampleRate(info);
+        int ch = channels(info);
+        switch (type) {
             case AAC_ELD -> {
-                media.configureAac("aac-eld", rate, ch, ASC_ELD_44100_2);
+                boolean hz48 = info.getAudioFormat() == AudioStreamInfo.AudioFormat.AAC_ELD_48000_2
+                        || info.getAudioFormat() == AudioStreamInfo.AudioFormat.AAC_ELD_48000_1;
+                media.configureAac("aac-eld", hz48 ? 48_000 : rate, ch,
+                        hz48 ? ASC_ELD_48000_2 : ASC_ELD_44100_2);
                 audioConfigured = true;
-                log.info("MSE audio fdk-wasm AAC-ELD {}Hz x{}", rate, ch);
+                if (!reopen) {
+                    log.info("MSE audio fdk-wasm AAC-ELD {}Hz x{}", rate, ch);
+                }
             }
             case AAC -> {
                 media.configureAac("aac-lc", rate, ch, ASC_LC_44100_2);
                 audioConfigured = true;
-                log.info("MSE audio fdk-wasm AAC-LC {}Hz x{}", rate, ch);
+                if (!reopen) {
+                    log.info("MSE audio fdk-wasm AAC-LC {}Hz x{}", rate, ch);
+                }
             }
             case ALAC -> {
-                media.configureAlac(rate, ch, alacCookie(audioStreamInfo));
+                media.configureAlac(rate, ch, alacCookie(info));
                 audioConfigured = true;
-                log.info("MSE audio alac.js ALAC {}Hz x{}", rate, ch);
+                if (!reopen) {
+                    log.info("MSE audio alac.js ALAC {}Hz x{}", rate, ch);
+                }
             }
-            default -> log.warn("MSE unsupported audio compression {}", audioCompressionType);
+            default -> {
+                if (!reopen) {
+                    log.warn("MSE unsupported audio compression {}", type);
+                }
+            }
         }
     }
 
@@ -309,14 +349,47 @@ public class MsePlayer implements Playback, AutoCloseable {
                 && audioCompressionType != AudioStreamInfo.CompressionType.ALAC) {
             return;
         }
+        if (audioCompressionType == AudioStreamInfo.CompressionType.AAC) {
+            int header = adtsHeaderLength(bytes, offset, length);
+            if (header > 0) {
+                media.sendAudioAu(bytes, offset + header, length - header);
+                return;
+            }
+        }
         media.sendAudioAu(bytes, offset, length);
+    }
+
+    /** ADTS sync word: cast/tests may send AAC-LC with headers; fdk RAW wants the AU. */
+    static int adtsHeaderLength(byte[] bytes, int offset, int length) {
+        if (bytes == null || length < 7 || offset < 0 || offset + 7 > bytes.length) {
+            return 0;
+        }
+        if ((bytes[offset] & 0xFF) != 0xFF || (bytes[offset + 1] & 0xF0) != 0xF0) {
+            return 0;
+        }
+        return (bytes[offset + 1] & 0x01) == 1 ? 7 : 9;
     }
 
     @Override
     public void onAudioSrcDisconnect() {
         audioConfigured = false;
         audioCompressionType = null;
+        lastAudioFormat = null;
         media.configureAac("none", 0, 0, new byte[0]);
+    }
+
+    @Override
+    public void onArtwork(NowPlayingArtwork artwork) {
+        if (artwork == null || artwork.isEmpty()) {
+            media.clearArtwork();
+            return;
+        }
+        media.setArtwork(artwork.mimeType(), artwork.bytes());
+    }
+
+    @Override
+    public void clearArtwork() {
+        media.clearArtwork();
     }
 
     @Override
@@ -344,6 +417,7 @@ public class MsePlayer implements Playback, AutoCloseable {
             try {
                 media.stopMirror();
                 media.stopHls();
+                media.clearArtwork();
                 if (media.isMirrorActive() || media.isHlsActive()) {
                     log.info("MSE presentation end aborted — new session already active");
                     return;
@@ -408,6 +482,7 @@ public class MsePlayer implements Playback, AutoCloseable {
     public void setObserver(Observer observer) {
         this.observer = observer == null ? Observer.NONE : observer;
         media.setOnEnded(() -> this.observer.onEnded());
+        media.setOnPresented(() -> this.observer.onPresented());
     }
 
     boolean isMirrorActive() {

@@ -92,6 +92,10 @@ public final class FairPlaySession {
         if (mediaStreamInfo.isPresent() && mediaStreamInfo.get() instanceof VideoStreamInfo) {
             fairPlayVideoDecryptor = null;
         }
+        // New ekey/eiv: the cached CBC decryptor would turn the next audio stream into noise.
+        if (rtsp.wasKeyMaterialUpdated()) {
+            fairPlayAudioDecryptor = null;
+        }
         return mediaStreamInfo;
     }
 

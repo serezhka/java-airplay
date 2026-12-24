@@ -66,6 +66,26 @@ public interface Playback {
 
     void onAudioSrcDisconnect();
 
+    /**
+     * RTP audio timeline jumped (large hole skipped). Stateful codecs should re-init.
+     */
+    default void onAudioDiscontinuity() {
+    }
+
+    /**
+     * Contiguous missing RTP packets were skipped after the live reorder give-up.
+     * Small gaps are normally concealed by simply advancing (no codec reset);
+     * larger holes fall back to {@link #onAudioDiscontinuity()}.
+     */
+    default void onAudioGap(int packetsSkipped) {
+        if (packetsSkipped >= AUDIO_GAP_DISCONTINUITY_PACKETS) {
+            onAudioDiscontinuity();
+        }
+    }
+
+    /** Soft-conceal gaps shorter than this; longer gaps re-init the decoder. */
+    int AUDIO_GAP_DISCONTINUITY_PACKETS = 8;
+
     default void onPlaylist(String playlistUri) {
     }
 
@@ -94,6 +114,17 @@ public interface Playback {
 
     default double volume() {
         return 1.0;
+    }
+
+    /**
+     * Album artwork from RTSP {@code SET_PARAMETER} ({@code image/jpeg} / {@code image/png}).
+     * Default no-op — receivers may hold/dump without rendering.
+     */
+    default void onArtwork(NowPlayingArtwork artwork) {
+    }
+
+    /** Drop held artwork (presentation end / mirror or HLS taking the stage). */
+    default void clearArtwork() {
     }
 
     default void onControlExchange(ControlExchange exchange) {
