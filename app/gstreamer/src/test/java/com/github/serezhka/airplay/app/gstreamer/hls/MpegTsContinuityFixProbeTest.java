@@ -78,6 +78,49 @@ class MpegTsContinuityFixProbeTest {
         }
     }
 
+    @Test
+    @Timeout(40)
+    void splitBuffersDoNotBreakDemux() throws Exception {
+        Assumptions.assumeTrue(ffmpegAvailable(), "ffmpeg needed to build a TS fixture");
+        Path dir = Files.createTempDirectory("ts-split-");
+        Path ts = dir.resolve("smoke.ts");
+        try {
+            Process ffmpeg = new ProcessBuilder(
+                    "ffmpeg", "-y",
+                    "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-tune", "zerolatency",
+                    "-c:a", "aac", "-ac", "2", "-ar", "44100",
+                    "-shortest", "-f", "mpegts", ts.toString()
+            ).redirectErrorStream(true).start();
+            Assumptions.assumeTrue(ffmpeg.waitFor(30, TimeUnit.SECONDS) && ffmpeg.exitValue() == 0,
+                    "ffmpeg failed to write TS");
+
+            AtomicInteger continuity = new AtomicInteger();
+            AtomicInteger errors = new AtomicInteger();
+            String loc = ts.toAbsolutePath().toString().replace('\\', '/');
+            // blocksize 1000 splits mid-188-byte packet, same as HLS HTTP chunks.
+            Pipeline pipe = (Pipeline) Gst.parseLaunch(
+                    "filesrc location=\"" + loc + "\" blocksize=1000 ! tsdemux name=d ! fakesink sync=false");
+            Element demux = pipe.getElementByName("d");
+            new MpegTsContinuityFix().install(demux);
+            pipe.getBus().connect((Bus.ERROR) (source, code, message) -> errors.incrementAndGet());
+            pipe.getBus().connect((Bus.WARNING) (source, code, message) -> {
+                if (message != null && (message.contains("CONTINUITY") || message.contains("No program"))) {
+                    continuity.incrementAndGet();
+                }
+            });
+            pipe.play();
+            Thread.sleep(2_500);
+            pipe.stop();
+            assertEquals(0, errors.get(), "split TS buffers produced a pipeline error");
+            assertEquals(0, continuity.get(), "split TS buffers produced continuity warnings");
+        } finally {
+            Files.deleteIfExists(ts);
+            Files.deleteIfExists(dir);
+        }
+    }
+
     private static boolean ffmpegAvailable() {
         try {
             Process p = new ProcessBuilder("ffmpeg", "-version").redirectErrorStream(true).start();

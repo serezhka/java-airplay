@@ -294,6 +294,32 @@ public final class PlaybackFixture {
         return new HlsFixture(playlist.toUri().toString(), media.toUri().toString(), seconds);
     }
 
+    /**
+     * Multi-segment VOD HLS like a phone video item: several MPEG-TS files behind
+     * one ENDLIST media playlist. Segment cuts reset continuity counters.
+     */
+    public static HlsFixture generateSegmentedHlsPlaylist(Path dir, int seconds) throws Exception {
+        Files.createDirectories(dir);
+        Path playlist = dir.resolve("mediadata.m3u8").toAbsolutePath().normalize();
+        Process p = new ProcessBuilder(
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=" + seconds + ":size=640x360:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=" + seconds,
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-tune", "zerolatency",
+                "-c:a", "aac", "-ac", "2", "-ar", "44100",
+                "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", dir.resolve("seg%03d.ts").toAbsolutePath().toString(),
+                playlist.toString()
+        ).redirectErrorStream(true).start();
+        String output = new String(p.getInputStream().readAllBytes());
+        boolean finished = p.waitFor(60, TimeUnit.SECONDS);
+        if (!finished || p.exitValue() != 0) {
+            throw new IllegalStateException("ffmpeg failed generating segmented HLS fixture: " + output);
+        }
+        Path first = dir.resolve("seg000.ts").toAbsolutePath().normalize();
+        return new HlsFixture(playlist.toUri().toString(), first.toUri().toString(), seconds);
+    }
+
     /** {@link #generateHlsPlaylist} result — playlist for GST; media URI is a reliable ffplay latch. */
     public record HlsFixture(String playlistUri, String mediaUri, int durationSeconds) {
     }

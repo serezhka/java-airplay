@@ -42,11 +42,24 @@ final class HlsSessionControl {
     }
 
     void stopHlsPlayback(Session session) {
+        stopHlsPlayback(session, false);
+    }
+
+    /** Reverse event or control channel is gone — the phone is no longer driving this item. */
+    void disconnectHlsClient(Session session) {
+        stopHlsPlayback(session, true);
+    }
+
+    private void stopHlsPlayback(Session session, boolean clientGone) {
         cancelPlaybackStartFallback(session.getId());
         hlsFcupService.cancelAllMasterPolls();
         hlsFcupService.clearReverseQueue(session);
         session.setHlsPlaylistState(null);
-        airPlayConsumer.onPlaylistRemoved();
+        if (clientGone) {
+            airPlayConsumer.onHlsClientDisconnected();
+        } else {
+            airPlayConsumer.onPlaylistRemoved();
+        }
     }
 
     /**

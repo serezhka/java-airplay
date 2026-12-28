@@ -95,6 +95,12 @@ public class DumpingAirPlayConsumer implements Playback {
     }
 
     @Override
+    public void onHlsClientDisconnected() {
+        player.onHlsClientDisconnected();
+        dumpSafely(dump::onPlaylistRemoved);
+    }
+
+    @Override
     public void onPause() {
         player.onPause();
         dumpSafely(dump::onPause);

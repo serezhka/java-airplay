@@ -65,6 +65,11 @@ final class RecordingPlayback implements Playback {
     }
 
     @Override
+    public void onHlsClientDisconnected() {
+        events.add("hlsClientDisconnected");
+    }
+
+    @Override
     public void onPause() {
         events.add("pause");
     }

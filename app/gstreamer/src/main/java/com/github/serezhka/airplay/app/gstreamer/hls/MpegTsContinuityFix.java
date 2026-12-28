@@ -26,10 +26,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * real-payload packets advance; stuffing mirrors the last payload CC. Discontinuity
  * indicators re-learn without forcing. Null packets are skipped.
  * <p>
- * Live path carries incomplete 188-byte tails across buffers (same as the test helper):
- * HLS HTTP often splits mid-packet; dropping the tail desyncs PES and yields periodic
- * {@code error while decoding MB} / smear even with software decode. Changed or
- * reframed buffers are swapped in with {@code gst_pad_probe_info_set_buffer}.
+ * Live path carries incomplete 188-byte tails across buffers. HLS HTTP often splits
+ * mid-packet; skipping that split packet shifts every later CC and yields
+ * {@code CONTINUITY} / missing-reference smear. The probe rewrites CC in place so
+ * the PAT stays visible (replacing the probe buffer hid the program on this binding).
  */
 @Slf4j
 final class MpegTsContinuityFix {
@@ -142,16 +142,15 @@ final class MpegTsContinuityFix {
         if (buffer == null) {
             return PadProbeReturn.OK;
         }
-        // Rewrite continuity counters in the mapped buffer. Replacing the probe
-        // buffer is not reliable on this GStreamer binding and hid the PAT, so
-        // the demuxer saw EOS with no program. A partial packet stays in place
-        // and the next buffer continues it.
+        // Rewrite in place and carry a mid-packet tail into the next buffer.
+        // Hunting for the next 0x47 inside each chunk skips the split packet and
+        // then rewrites every later CC one step behind the demuxer.
         ByteBuffer mapped = buffer.map(true);
         if (mapped == null) {
             return PadProbeReturn.OK;
         }
         try {
-            int fixed = rewrite(mapped);
+            int fixed = rewriteLive(mapped);
             if (fixed > 0) {
                 noteRewrite(fixed);
             }
@@ -249,16 +248,134 @@ final class MpegTsContinuityFix {
         return fixed;
     }
 
-    int rewrite(byte[] data, int offset, int length) {
-        int limit = offset + length;
-        // Only rewrite a buffer that already starts on a packet boundary.
-        // Hunting for 0x47 inside a mid-packet buffer rewrites payload and the
-        // demuxer then reports continuity errors and no video frames.
-        if (length < TS_PACKET || (data[offset] & 0xFF) != 0x47 || !looksAligned(data, offset, limit)) {
+    /** Live pad path: keep packet alignment across buffers, rewrite CC in place. */
+    int rewriteLive(ByteBuffer data) {
+        int pos = data.position();
+        int len = data.remaining();
+        if (len <= 0) {
             return 0;
         }
-        int full = (length / TS_PACKET) * TS_PACKET;
-        return rewriteAligned(data, offset, full);
+        if (data.hasArray() && !data.isReadOnly()) {
+            return rewriteCarried(data.array(), data.arrayOffset() + pos, len);
+        }
+        byte[] tmp = new byte[len];
+        int mark = data.position();
+        data.get(tmp);
+        data.position(mark);
+        int fixed = rewriteCarried(tmp, 0, len);
+        data.put(pos, tmp, 0, len);
+        return fixed;
+    }
+
+    /**
+     * Join the previous mid-packet tail with this slice, rewrite complete packets,
+     * and rewrite a trailing header as soon as its CC byte is in this slice.
+     * Does not change buffer length or drop leading bytes.
+     */
+    int rewriteCarried(byte[] data, int offset, int length) {
+        if (length <= 0) {
+            return 0;
+        }
+        int oldPending = pendingLen;
+        int total = oldPending + length;
+        byte[] work = scratch(total);
+        if (oldPending > 0) {
+            System.arraycopy(pending, 0, work, 0, oldPending);
+        }
+        System.arraycopy(data, offset, work, oldPending, length);
+        pendingLen = 0;
+
+        int syncAt = 0;
+        if ((work[0] & 0xFF) != 0x47) {
+            if (oldPending > 0) {
+                // Carried tail must start a packet. Drop it and resync on this slice.
+                oldPending = 0;
+                total = length;
+                System.arraycopy(data, offset, work, 0, length);
+            }
+            syncAt = findSync(work, 0, total);
+            if (syncAt < 0) {
+                stashPending(work, Math.max(0, total - (TS_PACKET - 1)), total);
+                return 0;
+            }
+        }
+
+        int fixed = 0;
+        int i = syncAt;
+        while (i + TS_PACKET <= total) {
+            if ((work[i] & 0xFF) != 0x47) {
+                int next = findSync(work, i + 1, total);
+                if (next < 0) {
+                    break;
+                }
+                i = next;
+                continue;
+            }
+            boolean ccInThisSlice = i + 3 >= oldPending;
+            if (rewritePacket(work, i) && ccInThisSlice) {
+                fixed++;
+            }
+            i += TS_PACKET;
+        }
+        int tail = total - i;
+        if (tail > 0 && headerReady(work, i, tail) && rewriteHeaderOnly(work, i, tail)
+                && i + 3 >= oldPending) {
+            fixed++;
+        }
+        if (tail > 0) {
+            stashPending(work, i, total);
+        }
+        System.arraycopy(work, oldPending, data, offset, length);
+        return fixed;
+    }
+
+    /**
+     * Rewrite CC on a partial packet without advancing {@link #lastCc}. The completed
+     * packet on the next buffer must still see the pre-tail continuity state.
+     */
+    private boolean rewriteHeaderOnly(byte[] work, int offset, int available) {
+        byte[] one = new byte[TS_PACKET];
+        System.arraycopy(work, offset, one, 0, available);
+        System.arraycopy(lastCc, 0, lastCcSnapshot, 0, PID_COUNT);
+        boolean changed = rewritePacket(one, 0);
+        System.arraycopy(lastCcSnapshot, 0, lastCc, 0, PID_COUNT);
+        if (changed) {
+            work[offset + 3] = one[3];
+        }
+        return changed;
+    }
+
+    private static boolean headerReady(byte[] data, int offset, int available) {
+        if (available < 4 || (data[offset] & 0xFF) != 0x47) {
+            return false;
+        }
+        int afc = ((data[offset + 3] & 0xFF) >> 4) & 0x3;
+        if (afc == 2 || afc == 3) {
+            if (available < 5) {
+                return false;
+            }
+            int adaptLen = data[offset + 4] & 0xFF;
+            return adaptLen == 0 || available >= 6;
+        }
+        return afc == 1;
+    }
+
+    int rewrite(byte[] data, int offset, int length) {
+        int limit = offset + length;
+        if (length < TS_PACKET) {
+            return 0;
+        }
+        int start = offset;
+        // HLS HTTP often starts a buffer mid-packet. Hunt only for a run of
+        // sync bytes 188 apart so payload 0x47 is not rewritten as a header.
+        if ((data[offset] & 0xFF) != 0x47 || !looksAligned(data, offset, limit)) {
+            start = findSync(data, offset, limit);
+            if (start < 0) {
+                return 0;
+            }
+        }
+        int full = ((limit - start) / TS_PACKET) * TS_PACKET;
+        return rewriteAligned(data, start, full);
     }
 
     int rewriteAligned(byte[] data, int offset, int length) {

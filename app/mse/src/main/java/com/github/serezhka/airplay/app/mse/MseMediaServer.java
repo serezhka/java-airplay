@@ -1121,7 +1121,14 @@ final class MseMediaServer implements AutoCloseable {
             }
             // Once the browser has a real media clock, gently sync so we do not drift
             // forever on wall-clock alone — but never while scrubbing or before first media.
+            // A segmented reload can report an earlier currentTime; walking /playback-info
+            // backward makes the sender timeline jump behind the picture.
             if (!hlsPaused && !hlsEnded && scrubHoldSeconds < 0 && position > 0.5) {
+                double reported = currentHlsPositionSeconds();
+                if (position + 0.35 < reported) {
+                    log.debug("MSE HLS clock ignored backward sample {} < {}", position, reported);
+                    return;
+                }
                 positionBaseSeconds = position;
                 positionAnchorNanos = System.nanoTime();
             }

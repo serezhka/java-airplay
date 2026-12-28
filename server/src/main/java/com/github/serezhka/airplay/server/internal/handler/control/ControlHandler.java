@@ -88,7 +88,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
             ChannelHandlerContext eventCtx = reverse.get("event");
             if (eventCtx == ctx) {
                 log.info("Reverse event channel closed, stopping HLS session {}", session.getId());
-                hlsSession.stopHlsPlayback(session);
+                hlsSession.disconnectHlsClient(session);
                 if (!anySessionHasHls()) {
                     // A video server still running is the mirror the sender just resumed.
                     // Stopping it here drops the picture while that session stays up.
@@ -1010,7 +1010,7 @@ public class ControlHandler extends ChannelInboundHandlerAdapter {
         }
         if (session.getHlsPlaylistState() != null) {
             try {
-                hlsSession.stopHlsPlayback(session);
+                hlsSession.disconnectHlsClient(session);
             } catch (Exception e) {
                 log.debug("HLS stop on {}: {}", reason, e.toString());
             }

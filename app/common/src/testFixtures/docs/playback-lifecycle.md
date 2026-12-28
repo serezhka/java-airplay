@@ -67,6 +67,11 @@ sequenceDiagram
     Note over User,App: Case J — Mirror tears active HLS
     Phone->>App: onPlaylist (playing)
     Phone->>App: onVideoFormat (HLS must stop)
+
+    Note over User,App: Case K — Multi-segment VOD HLS
+    Phone->>App: onPlaylist(segmented mediadata.m3u8)
+    App-->>Phone: duration matches EXTINF sum
+    Note right of App: Position tracks wall clock for ~4s
 ```
 
 ## Timing cheat-sheet
@@ -77,6 +82,7 @@ sequenceDiagram
 | AAC / ALAC / AAC-ELD | ~4 s | complete AUs from a ~5 s 440 Hz fixture |
 | Pause hold | ~2 s | `Thread.sleep` after `onPause` |
 | HLS watch | up to ~25 s | wait until `position ≥ 3` |
+| Segmented HLS | ~4 s wall | multi-segment m3u8; clock must advance with wall time |
 
 CI-only knobs (not release `application.properties`): `airplay.*.hls.headless`,
 `airplay.gst.appsink`, xvfb / Pulse null sink on the runner.

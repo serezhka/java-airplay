@@ -481,6 +481,17 @@ public class GstPlayer implements Playback {
     }
 
     @Override
+    public void onHlsClientDisconnected() {
+        // App closed: the item-change hold only pauses, and a slow pause left the clip playing.
+        GstFullscreenWindow.holdStill();
+        hls.stop();
+        handoff.onPlaylistRemoved();
+        cancel(hlsHoldTask);
+        hlsHoldTask = handoffExec.schedule(this::holdElapsed, HLS_HOLD_MS, TimeUnit.MILLISECONDS);
+        log.info("HLS client disconnected, playback stopped");
+    }
+
+    @Override
     public void onPlaylistContent(String playlistUri, String content) {
         if (playlistUri == null || !playlistUri.contains("mediadata.m3u8") || content == null) {
             return;

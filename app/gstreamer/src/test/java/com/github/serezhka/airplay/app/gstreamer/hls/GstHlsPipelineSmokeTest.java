@@ -84,6 +84,57 @@ class GstHlsPipelineSmokeTest {
         }
     }
 
+    /**
+     * Local stand-in for a phone YouTube item: multi-segment MPEG-TS, HTTP bodies
+     * written in 1000-byte chunks (mid-packet), no live CDN. The reported clock
+     * stays at 0 until the first picture, then advances.
+     */
+    @Test
+    @Timeout(90)
+    void youtubeLikeChunkedHlsHoldsClockUntilPicture() throws Exception {
+        Assumptions.assumeTrue(gstLaunchAvailable(), "gst-launch-1.0 not available");
+        Assumptions.assumeTrue(ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
+
+        Path dir = temp.resolve("yt-like");
+        Files.createDirectories(dir);
+        Path playlist = dir.resolve("mediadata.m3u8");
+        Process ffmpeg = new ProcessBuilder(
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=8:size=320x240:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-tune", "zerolatency",
+                "-c:a", "aac", "-ac", "2", "-ar", "44100",
+                "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                "-hls_segment_filename", dir.resolve("seg%03d.ts").toAbsolutePath().toString(),
+                playlist.toAbsolutePath().toString()
+        ).redirectErrorStream(true).start();
+        Assumptions.assumeTrue(ffmpeg.waitFor(45, TimeUnit.SECONDS) && ffmpeg.exitValue() == 0,
+                "ffmpeg failed to write chunked HLS fixture");
+
+        System.setProperty("airplay.gst.hls.headless", "true");
+        HttpServer http = serveChunkedHls(dir);
+        String uri = "http://127.0.0.1:" + http.getAddress().getPort() + "/mediadata.m3u8";
+
+        GstHlsPipeline hls = new GstHlsPipeline();
+        java.util.concurrent.CountDownLatch picture = new java.util.concurrent.CountDownLatch(1);
+        hls.setOnPresented(picture::countDown);
+        try {
+            hls.start(uri, 1.0);
+            long deadline = System.currentTimeMillis() + 8_000;
+            while (!hls.picturePresented() && System.currentTimeMillis() < deadline) {
+                assertTrue(hls.currentPositionSeconds() < 0.05,
+                        "clock ran before the first picture: " + hls.currentPositionSeconds());
+                Thread.sleep(50);
+            }
+            assertTrue(picture.await(12, TimeUnit.SECONDS), "chunked HLS never showed a picture");
+            awaitReported(hls, 0.4, 12_000);
+        } finally {
+            hls.stop();
+            http.stop(0);
+            System.clearProperty("airplay.gst.hls.headless");
+        }
+    }
+
     /** A second item reuses the playbin and window; the clock still moves. */
     @Test
     @Timeout(90)
@@ -175,6 +226,47 @@ class GstHlsPipelineSmokeTest {
         return server;
     }
 
+    /** Serve playlist + segments, flushing every 1000 bytes so TS packets split like HLS HTTP. */
+    private static HttpServer serveChunkedHls(Path dir) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String name = exchange.getRequestURI().getPath();
+            if (name.startsWith("/")) {
+                name = name.substring(1);
+            }
+            Path file = dir.resolve(name).normalize();
+            if (!file.startsWith(dir) || !Files.isRegularFile(file)) {
+                exchange.sendResponseHeaders(404, -1);
+                exchange.close();
+                return;
+            }
+            byte[] body = Files.readAllBytes(file);
+            String type = name.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "video/mp2t";
+            exchange.getResponseHeaders().set("Content-Type", type);
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                int off = 0;
+                while (off < body.length) {
+                    int n = Math.min(1000, body.length - off);
+                    out.write(body, off, n);
+                    out.flush();
+                    off += n;
+                }
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    private static boolean ffmpegAvailable() {
+        try {
+            Process p = new ProcessBuilder("ffmpeg", "-version").redirectErrorStream(true).start();
+            return p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static boolean gstLaunchAvailable() {
         try {
             GstPlayerUtils.configurePaths();
@@ -238,6 +330,17 @@ class GstHlsPipelineSmokeTest {
             Thread.sleep(100);
         }
         assertTrue(false, "playbin did not rewind below " + max + ", last=" + hls.pipelinePositionSeconds());
+    }
+
+    private static void awaitReported(GstHlsPipeline hls, double min, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (hls.currentPositionSeconds() >= min) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        assertTrue(false, "reported position never reached " + min + ", last=" + hls.currentPositionSeconds());
     }
 
     private static void awaitPosition(GstHlsPipeline hls, double min, long timeoutMs) throws InterruptedException {

@@ -178,15 +178,15 @@ class MpegTsContinuityFixTest {
     }
 
     @Test
-    void rewriteSkipsJunkBeforeSyncAndFixesAlignedPackets() {
+    void rewriteFindsSyncAfterJunkAndFixesAlignedPackets() {
         MpegTsContinuityFix fix = new MpegTsContinuityFix();
         byte[] junk = new byte[188 * 2 + 7];
         // 7 garbage bytes then two packets (CC 1 then reset 0 → expect 2)
         System.arraycopy(payload(0x130, 1).array(), 0, junk, 7, 188);
         System.arraycopy(payload(0x130, 0).array(), 0, junk, 7 + 188, 188);
-        byte[] before = junk.clone();
-        assertEquals(0, fix.rewrite(junk, 0, junk.length));
-        assertArrayEquals(before, junk);
+        assertEquals(1, fix.rewrite(junk, 0, junk.length));
+        assertEquals(1, junk[7 + 3] & 0x0F);
+        assertEquals(2, junk[7 + 188 + 3] & 0x0F);
     }
 
     @Test
@@ -279,6 +279,54 @@ class MpegTsContinuityFixTest {
         assertEquals(0, fix.pendingLen());
         assertEquals(3, out2[3] & 0x0F);
         assertEquals(4, out2[188 + 3] & 0x0F);
+    }
+
+    @Test
+    void liveCarryKeepsContinuousCcWhenHttpChunksSplitPackets() {
+        // Live HLS reads often land mid-packet (blocksize 1000 / 4096). The pad probe
+        // must not skip that split packet and then rewrite every later CC.
+        byte[] stream = new byte[188 * 24];
+        for (int i = 0; i < 24; i++) {
+            System.arraycopy(payload(0x180, i & 0x0F).array(), 0, stream, i * 188, 188);
+        }
+        byte[] original = stream.clone();
+        MpegTsContinuityFix fix = new MpegTsContinuityFix();
+        int[] cuts = {100, 1000, 1000 + 188 * 3 + 17, 4096, stream.length};
+        int from = 0;
+        for (int cut : cuts) {
+            int n = cut - from;
+            fix.rewriteCarried(stream, from, n);
+            from = cut;
+        }
+        assertArrayEquals(original, stream, "continuous CC must survive mid-packet live chunks");
+        assertEquals(0, fix.pendingLen());
+    }
+
+    @Test
+    void liveCarryRewritesYoutubeCutAcrossSplitBuffers() {
+        ByteBuffer stream = ByteBuffer.allocate(188 * 10);
+        for (int cc = 0; cc <= 3; cc++) {
+            stream.put(payload(0x181, cc));
+        }
+        for (int cc = 4; cc <= 7; cc++) {
+            stream.put(emptyAdaptStuffing(0x181, cc));
+        }
+        stream.put(payload(0x181, 0));
+        stream.put(payload(0x181, 1));
+        stream.flip();
+        byte[] raw = new byte[stream.remaining()];
+        stream.get(raw);
+
+        MpegTsContinuityFix fix = new MpegTsContinuityFix();
+        int[] cuts = {100, 250, 188 * 3 + 50, 188 * 5 + 17, raw.length};
+        int from = 0;
+        for (int cut : cuts) {
+            fix.rewriteCarried(raw, from, cut - from);
+            from = cut;
+        }
+        assertEquals(0, fix.pendingLen());
+        assertTrue(demuxerPayloadCcContinuous(ByteBuffer.wrap(raw)),
+                "live carry must keep demuxer CC continuous across a YouTube-style cut");
     }
 
     @Test

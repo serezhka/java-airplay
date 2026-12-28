@@ -568,6 +568,15 @@ public final class GstHlsPipeline {
     }
 
     public double currentPositionSeconds() {
+        // Phone /playback-info must not run ahead of the first visible frame.
+        // An explicit seek still publishes its target so the sender does not snap back to 0.
+        if (!presented.get() && !ended && !seekPicturePending) {
+            Double seek = pendingSeekSeconds;
+            if (seek == null || seek < 0.05) {
+                return 0;
+            }
+            return seek;
+        }
         // For a few seconds after a URI change, never publish the previous item's minute.
         if (System.nanoTime() < acceptResetAfterNanos) {
             scrubClock.clear();
@@ -609,7 +618,7 @@ public final class GstHlsPipeline {
             return playlistDurationSeconds;
         }
         double gst = querySeconds(true);
-        if (gst > 0 && gst <= 600) {
+        if (gst > 0 && gst <= 86_400) {
             return gst;
         }
         return 0;
@@ -684,8 +693,8 @@ public final class GstHlsPipeline {
 
     /**
      * playbin3 on some GStreamer builds never exposes a usable POSITION (and headless
-     * fakesink may skip BUFFER probes). After first picture — or 1s PLAYING with a known
-     * VOD length — wall clock is a safe playback-info source.
+     * fakesink may skip BUFFER probes). After the first picture, wall clock is a safe
+     * playback-info source.
      */
     private void maybeTrustWallClockFallback() {
         if (mediaClockTrusted || uri == null || paused || ended) {
@@ -693,12 +702,13 @@ public final class GstHlsPipeline {
         }
         if (presented.get()) {
             trustMediaClock("first-picture");
-            return;
         }
-        if (playlistDurationSeconds > 0 && startedAtNanos != 0
-                && System.nanoTime() - startedAtNanos >= 1_000_000_000L) {
-            trustMediaClock("playing-without-gst-position");
-        }
+        // Wall clock before the first picture made the sender timeline run while
+        // the sink was still blank.
+    }
+
+    boolean picturePresented() {
+        return presented.get();
     }
 
     private void trustMediaClock(String reason) {

@@ -241,6 +241,16 @@ public class FFmpegPlayer implements Playback {
     }
 
     @Override
+    public void onHlsClientDisconnected() {
+        pendingStartSeekSeconds = null;
+        holdingHls = true;
+        hls.stop();
+        long gen = holdGen.incrementAndGet();
+        handoffExec.schedule(() -> holdElapsed(gen), HLS_HOLD_MS, TimeUnit.MILLISECONDS);
+        log.info("HLS client disconnected, playback stopped");
+    }
+
+    @Override
     public void onPlaylistContent(String playlistUri, String content) {
         if (playlistUri == null || !playlistUri.contains("mediadata.m3u8") || content == null) {
             return;

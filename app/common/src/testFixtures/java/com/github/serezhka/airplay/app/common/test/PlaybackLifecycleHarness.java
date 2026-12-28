@@ -39,6 +39,11 @@ public final class PlaybackLifecycleHarness {
         default String playlistArg(PlaybackFixture.HlsFixture hls) {
             return hls.mediaUri();
         }
+
+        /** Multi-segment media playlist URI/path for this OS. */
+        default String segmentedPlaylistArg(PlaybackFixture.HlsFixture hls) {
+            return hls.playlistUri();
+        }
     }
 
     /** Case E — audio-only (Music) then disconnect. */
@@ -201,6 +206,59 @@ public final class PlaybackLifecycleHarness {
             player.onVideoFormat(new VideoStreamInfo("post-hls-midstop"));
             PlaybackFixture.playVideo(player, PlaybackFixture.WATCH_FRAMES);
             assertTrue(probe.videoAlive().getAsBoolean(), "mirror did not start after mid-play HLS stop");
+        } finally {
+            player.onPlaylistRemoved();
+            player.onVideoSrcDisconnect();
+            player.onPresentationEnded();
+            deleteQuietly(hlsDir);
+        }
+    }
+
+    /**
+     * Case K — multi-segment VOD HLS (phone video item). The reported clock must
+     * follow wall time; a stuck timeline is the sender/receiver desync.
+     */
+    public static void segmentedHlsClockTracksWall(Probe probe, Path hlsDir) throws Exception {
+        assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
+        Playback player = probe.player();
+        CountDownLatch presentedLatch = new CountDownLatch(1);
+        player.setObserver(new Playback.Observer() {
+            @Override
+            public void onEnded() {
+            }
+
+            @Override
+            public void onPresented() {
+                presentedLatch.countDown();
+            }
+        });
+        try {
+            PlaybackFixture.HlsFixture hls = PlaybackFixture.generateSegmentedHlsPlaylist(hlsDir, 16);
+            String playlistBody = Files.readString(Path.of(java.net.URI.create(hls.playlistUri())));
+            player.onPlaylist(probe.segmentedPlaylistArg(hls));
+            player.onPlaylistContent(hls.playlistUri(), playlistBody);
+
+            boolean presented = presentedLatch.await(25, TimeUnit.SECONDS);
+            PlaybackFixture.awaitTrue(probe.hlsActive(), 15_000, "segmented HLS never became active");
+            assertTrue(presented, "segmented HLS never showed a picture");
+            PlaybackFixture.awaitPosition(probe.position(), 2.0, 25_000);
+
+            double duration = player.info().duration();
+            assertTrue(duration >= 15.0 && duration <= 18.0,
+                    "segmented HLS duration should match the playlist, got " + duration);
+
+            double t0 = probe.position().getAsDouble();
+            long wall0 = System.nanoTime();
+            Thread.sleep(4_000);
+            double t1 = probe.position().getAsDouble();
+            double wall = (System.nanoTime() - wall0) / 1_000_000_000.0;
+            assertTrue(t1 + 0.05 >= t0,
+                    "HLS clock walked backward: " + t0 + " -> " + t1);
+            assertTrue(t1 >= t0 + 2.0,
+                    "HLS clock stuck or lagged: " + t0 + " -> " + t1 + " over " + wall + "s");
+            assertTrue((t1 - t0) > wall * 0.45,
+                    "HLS clock drifted from wall time: media " + (t1 - t0) + "s vs wall " + wall + "s");
+            assertEquals(1.0, player.info().rate(), 0.001);
         } finally {
             player.onPlaylistRemoved();
             player.onVideoSrcDisconnect();

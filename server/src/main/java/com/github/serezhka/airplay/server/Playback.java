@@ -99,6 +99,14 @@ public interface Playback {
     default void onPlaylistRemoved() {
     }
 
+    /**
+     * HLS sender dropped the reverse event or control channel (app closed / Wi-Fi).
+     * Stop decoding now. A mirror SETUP may still reuse the presentation window.
+     */
+    default void onHlsClientDisconnected() {
+        onPlaylistRemoved();
+    }
+
     default void onPause() {
     }
 

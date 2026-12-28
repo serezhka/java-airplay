@@ -57,10 +57,12 @@ class MpegTsContinuityFixLiveSegTest {
         Path concat = Files.createTempFile("yt-two", ".ts");
         Files.write(concat, concatBytes(SEG0, SEG1));
         try {
-            int raw = countContinuity(concat, false);
+            int raw = countContinuity(concat, false, 0);
             assertTrue(raw > 0, "raw concat must warn CONTINUITY, got " + raw);
-            int fixed = countContinuity(concat, true);
+            int fixed = countContinuity(concat, true, 0);
             assertEquals(0, fixed, "probe must clear CONTINUITY");
+            int splitFixed = countContinuity(concat, true, 1000);
+            assertEquals(0, splitFixed, "probe must clear CONTINUITY on mid-packet HTTP chunks");
         } finally {
             Files.deleteIfExists(concat);
         }
@@ -75,11 +77,14 @@ class MpegTsContinuityFixLiveSegTest {
         return out;
     }
 
-    private static int countContinuity(Path ts, boolean installFix) throws Exception {
+    private static int countContinuity(Path ts, boolean installFix, int blocksize) throws Exception {
         AtomicInteger continuity = new AtomicInteger();
         String loc = ts.toAbsolutePath().toString().replace('\\', '/');
+        String src = blocksize > 0
+                ? "filesrc location=\"" + loc + "\" blocksize=" + blocksize
+                : "filesrc location=\"" + loc + "\"";
         Pipeline pipe = (Pipeline) Gst.parseLaunch(
-                "filesrc location=\"" + loc + "\" ! tsdemux name=d ! fakesink sync=false");
+                src + " ! tsdemux name=d ! fakesink sync=false");
         Element demux = pipe.getElementByName("d");
         if (installFix) {
             new MpegTsContinuityFix().install(demux);

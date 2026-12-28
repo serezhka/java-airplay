@@ -152,6 +152,13 @@ class FFmpegPlaybackTest {
 
     @Test
     @Timeout(180)
+    void segmentedHlsClockTracksWall() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-seg-");
+        PlaybackLifecycleHarness.segmentedHlsClockTracksWall(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
     void hlsPauseResumeSeekThenBackToMirror() throws Exception {
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
         Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-");
@@ -247,6 +254,11 @@ class FFmpegPlaybackTest {
             @Override
             public String playlistArg(PlaybackFixture.HlsFixture hls) {
                 return PlaybackLifecycleHarness.ffplayMediaArg(hls.mediaUri());
+            }
+
+            @Override
+            public String segmentedPlaylistArg(PlaybackFixture.HlsFixture hls) {
+                return PlaybackLifecycleHarness.ffplayMediaArg(hls.playlistUri());
             }
         };
     }

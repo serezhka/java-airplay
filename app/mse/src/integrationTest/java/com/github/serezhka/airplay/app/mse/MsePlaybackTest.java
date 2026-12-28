@@ -209,6 +209,20 @@ class MsePlaybackTest {
 
     @Test
     @Timeout(180)
+    void segmentedHlsClockTracksWall() throws Exception {
+        assumeBrowser();
+        assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
+        Path hlsDir = Files.createTempDirectory("airplay-mse-hls-seg-");
+        MsePlayer player = new MsePlayer(30);
+        try {
+            PlaybackLifecycleHarness.segmentedHlsClockTracksWall(probe(player), hlsDir);
+        } finally {
+            player.close();
+        }
+    }
+
+    @Test
+    @Timeout(180)
     void mirrorTearsActiveHls() throws Exception {
         assumeBrowser();
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");

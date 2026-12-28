@@ -164,7 +164,7 @@ class ControlHandlerPlaybackWiringTest {
             assertTrue(session.getVideoServer().isRunning(),
                     "reverse /event close must leave the resumed mirror socket accepting");
             assertFalse(playback.events().contains("videoDisconnect"));
-            assertTrue(playback.eventsContainInOrder("playlistRemoved"));
+            assertTrue(playback.eventsContainInOrder("hlsClientDisconnected"));
             assertFalse(playback.events().contains("presentationEnded"));
         } finally {
             session.getReverseContexts().remove("event");

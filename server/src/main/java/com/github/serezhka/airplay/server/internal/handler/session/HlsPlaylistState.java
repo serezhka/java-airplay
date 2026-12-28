@@ -159,6 +159,10 @@ public class HlsPlaylistState {
         this.pendingSeekSeconds = pendingSeekSeconds;
     }
 
+    public Double getPendingSeekSeconds() {
+        return pendingSeekSeconds;
+    }
+
     public Double takePendingSeekSeconds() {
         Double seek = pendingSeekSeconds;
         pendingSeekSeconds = null;
