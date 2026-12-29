@@ -60,6 +60,11 @@ public class HlsPlaylistState {
     /** True once any mediadata lacked {@code #EXT-X-ENDLIST} (sliding live / event window). */
     private volatile boolean livePlaylist;
     private Double pendingSeekSeconds;
+    /**
+     * Start offset from {@code /play}. Survives {@link #takePendingSeekSeconds()} so
+     * {@code /playback-info} can keep the sender on that mark until the first picture.
+     */
+    private double startPositionSeconds;
     /** Best-effort VOD duration from media playlist {@code #EXTINF} sums. */
     private volatile double mediaDurationSeconds;
     /** AirPlay playback rate: {@code 0} paused, {@code 1} playing. */
@@ -157,6 +162,9 @@ public class HlsPlaylistState {
 
     public void setPendingSeekSeconds(Double pendingSeekSeconds) {
         this.pendingSeekSeconds = pendingSeekSeconds;
+        if (pendingSeekSeconds != null && pendingSeekSeconds > 0) {
+            this.startPositionSeconds = pendingSeekSeconds;
+        }
     }
 
     public Double getPendingSeekSeconds() {

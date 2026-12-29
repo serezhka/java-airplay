@@ -104,6 +104,26 @@ class HlsPlaybackInfoTest {
     }
 
     @Test
+    void awaitingPresentationKeepsStartSeekAfterPipelineConsumesIt() {
+        var hls = new HlsPlaylistState(
+                "mlhls://localhost/master.m3u8",
+                "http://127.0.0.1/playlist/master.m3u8?session=x");
+        hls.putPlaylist("mlhls://localhost/itag/136/mediadata.m3u8", """
+                #EXTM3U
+                #EXTINF:1033.366613,
+                a.ts
+                #EXT-X-ENDLIST
+                """);
+        hls.setPendingSeekSeconds(7.189119);
+        hls.takePendingSeekSeconds();
+        hls.awaitPresentation();
+
+        var info = HlsPlaybackInfo.resolve(hls, new Playback.Info(1033.366613, 0.0, 1));
+        assertEquals(7.189119, info.position(), 0.0001);
+        assertEquals(0.0, info.rate(), 0.001);
+    }
+
+    @Test
     void livePostEosGapReportsNotReady() {
         var hls = new HlsPlaylistState(
                 "mlhls://localhost/master.m3u8",

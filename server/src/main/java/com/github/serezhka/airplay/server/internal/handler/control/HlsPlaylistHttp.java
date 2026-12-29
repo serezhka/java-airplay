@@ -326,7 +326,7 @@ final class HlsPlaylistHttp {
                             writePlain(ctx, request, HttpResponseStatus.BAD_GATEWAY, err.toString());
                             return;
                         }
-                        int status = upstreamResponse.statusCode();
+                        int status = upstreamResponse.status();
                         if (status >= 400) {
                             writePlain(ctx, request, HttpResponseStatus.valueOf(status), "upstream " + status);
                             return;
@@ -336,9 +336,9 @@ final class HlsPlaylistHttp {
                             writePlain(ctx, request, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, "too large");
                             return;
                         }
-                        String contentType = upstreamResponse.headers()
-                                .firstValue("content-type")
-                                .orElse("application/octet-stream");
+                        String contentType = upstreamResponse.contentType() == null
+                                ? "application/octet-stream"
+                                : upstreamResponse.contentType();
                         if (HlsCdnProxy.looksLikePlaylist(contentType, bytes)) {
                             String text = new String(bytes, StandardCharsets.UTF_8);
                             String rewritten = HlsCdnProxy.rewritePlaylistForProxy(
@@ -355,8 +355,9 @@ final class HlsPlaylistHttp {
                             response.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
                             HttpUtil.setContentLength(response, bytes.length);
                             response.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-store");
-                            upstreamResponse.headers().firstValue("content-range")
-                                    .ifPresent(v -> response.headers().set(HttpHeaderNames.CONTENT_RANGE, v));
+                            if (upstreamResponse.contentRange() != null) {
+                                response.headers().set(HttpHeaderNames.CONTENT_RANGE, upstreamResponse.contentRange());
+                            }
                             boolean keepAlive = HttpUtil.isKeepAlive(request);
                             if (!keepAlive) {
                                 response.headers().set(HttpHeaderNames.CONNECTION, "close");

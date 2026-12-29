@@ -36,9 +36,13 @@ final class HlsPlaybackInfo {
             if (hls.isAwaitingPresentation() && !hls.isWaitingForMasterChange()) {
                 // Keep the sender clock frozen until the first frame. rate=1 here
                 // made the phone timeline run while the receiver was still blank.
+                // The pipeline consumes pendingSeekSeconds at start; the /play offset
+                // must stay visible until that picture, or the phone snaps back to 0.
                 Double seek = hls.getPendingSeekSeconds();
                 if (seek != null && seek > 0) {
                     position = seek;
+                } else if (hls.getStartPositionSeconds() > 0) {
+                    position = hls.getStartPositionSeconds();
                 } else if (position > 0.05) {
                     // Player clocks that have not shown a frame yet must not move the phone.
                     position = 0;

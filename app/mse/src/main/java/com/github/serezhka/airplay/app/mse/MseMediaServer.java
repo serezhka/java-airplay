@@ -40,17 +40,14 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import com.github.serezhka.airplay.app.common.hls.HlsPlaybackMath;
+import com.github.serezhka.airplay.server.internal.handler.session.HlsCdnProxy;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -92,10 +89,6 @@ final class MseMediaServer implements AutoCloseable {
     private volatile CountDownLatch pageReady = new CountDownLatch(1);
     private final AtomicReference<PlaybackSnapshot> lastPlayback =
             new AtomicReference<>(new PlaybackSnapshot(0, 0, 0, "idle"));
-    private final HttpClient hlsHttp = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
     private final Object pendingNalsLock = new Object();
     private final ArrayDeque<byte[]> pendingNals = new ArrayDeque<>();
     private int pendingNalBytes;
@@ -950,15 +943,9 @@ final class MseMediaServer implements AutoCloseable {
                 });
                 return;
             }
-            // Never hlsHttp.send() on the Netty event loop: a slow mediadata/FCUP refresh
+            // Never fetch on the Netty event loop: a slow mediadata/FCUP refresh
             // during scrub stalls control WS + every other /hls fetch (cascade timeouts).
-            hlsHttp.sendAsync(
-                            HttpRequest.newBuilder(upstreamUri)
-                                    .timeout(Duration.ofSeconds(20))
-                                    .header("User-Agent", "airplay-mse-hls-proxy")
-                                    .GET()
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofByteArray())
+            HlsCdnProxy.fetchAsync(upstream, java.util.Optional.ofNullable(request.headers().get(HttpHeaderNames.RANGE)))
                     .whenComplete((upstreamResponse, err) -> ctx.channel().eventLoop().execute(() -> {
                         try {
                             if (err != null) {
@@ -967,16 +954,16 @@ final class MseMediaServer implements AutoCloseable {
                                         err.toString().getBytes(StandardCharsets.UTF_8), "text/plain");
                                 return;
                             }
-                            if (upstreamResponse.statusCode() >= 400) {
-                                writeHttp(ctx, request, HttpResponseStatus.valueOf(upstreamResponse.statusCode()),
-                                        ("upstream " + upstreamResponse.statusCode())
+                            if (upstreamResponse.status() >= 400) {
+                                writeHttp(ctx, request, HttpResponseStatus.valueOf(upstreamResponse.status()),
+                                        ("upstream " + upstreamResponse.status())
                                                 .getBytes(StandardCharsets.UTF_8),
                                         "text/plain");
                                 return;
                             }
-                            String contentType = upstreamResponse.headers()
-                                    .firstValue("content-type")
-                                    .orElse("application/octet-stream");
+                            String contentType = upstreamResponse.contentType() == null
+                                    ? "application/octet-stream"
+                                    : upstreamResponse.contentType();
                             writeProxiedUpstream(ctx, request, upstream, upstreamResponse.body(), contentType);
                         } finally {
                             request.release();

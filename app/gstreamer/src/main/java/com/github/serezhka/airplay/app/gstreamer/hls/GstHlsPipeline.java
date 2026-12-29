@@ -124,7 +124,8 @@ public final class GstHlsPipeline {
                 paused = false;
                 ended = false;
                 positionBaseSeconds = 0;
-                positionAnchorNanos = System.nanoTime();
+                // Wall clock starts with the first picture, not with pipeline preroll.
+                positionAnchorNanos = 0;
                 startedAtNanos = System.nanoTime();
                 lastEndedNotifyNanos = 0;
                 mediaClockTrusted = false;
@@ -455,7 +456,7 @@ public final class GstHlsPipeline {
         paused = false;
         ended = false;
         positionBaseSeconds = 0;
-        positionAnchorNanos = System.nanoTime();
+        positionAnchorNanos = 0;
         startedAtNanos = System.nanoTime();
         lastEndedNotifyNanos = 0;
         mediaClockTrusted = false;
@@ -570,12 +571,8 @@ public final class GstHlsPipeline {
     public double currentPositionSeconds() {
         // Phone /playback-info must not run ahead of the first visible frame.
         // An explicit seek still publishes its target so the sender does not snap back to 0.
-        if (!presented.get() && !ended && !seekPicturePending) {
-            Double seek = pendingSeekSeconds;
-            if (seek == null || seek < 0.05) {
-                return 0;
-            }
-            return seek;
+        if (!presented.get() && !ended) {
+            return heldStartPositionSeconds();
         }
         // For a few seconds after a URI change, never publish the previous item's minute.
         if (System.nanoTime() < acceptResetAfterNanos) {
@@ -604,6 +601,18 @@ public final class GstHlsPipeline {
         double pos = scrubClock.report(rawPositionSeconds(), wallClockSeconds());
         checkPositionAtEnd(pos);
         return ended ? durationSeconds() : pos;
+    }
+
+    /** Seek target, or the start offset already accepted, until the first picture. */
+    private double heldStartPositionSeconds() {
+        Double seek = pendingSeekSeconds;
+        if (seek != null && seek >= 0.05) {
+            return seek;
+        }
+        if (positionBaseSeconds >= 0.05) {
+            return positionBaseSeconds;
+        }
+        return 0;
     }
 
     /** Raw pipeline clock position (0 if unknown) — for smoke tests. */
@@ -782,6 +791,8 @@ public final class GstHlsPipeline {
         if (uri == null || !presented.compareAndSet(false, true)) {
             return;
         }
+        // Preroll must not be published as playback time. The picture is the start mark.
+        positionAnchorNanos = System.nanoTime();
         trustMediaClock("first-picture");
         log.info("HLS first picture");
         try {
