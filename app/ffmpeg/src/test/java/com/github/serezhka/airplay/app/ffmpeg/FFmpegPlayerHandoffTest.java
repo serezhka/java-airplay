@@ -51,6 +51,44 @@ class FFmpegPlayerHandoffTest {
     }
 
     @Test
+    void clientDisconnectKeepsTheHeldWindowUntilHoldElapses() throws Exception {
+        System.setProperty("airplay.ffmpeg.hls.headless", "true");
+        FFmpegPlayer player = new FFmpegPlayer();
+        try {
+            player.onPlaylist("http://127.0.0.1:9/missing.m3u8");
+            player.onHlsClientDisconnected();
+            assertTrue(player.isHlsActive(), "disconnect must keep the last frame during the hold");
+            Thread.sleep(400);
+            assertTrue(player.isHlsActive(), "disconnect hold must outlast a short remirror gap");
+            long deadline = System.nanoTime() + 5_000_000_000L;
+            while (player.isHlsActive() && System.nanoTime() < deadline) {
+                Thread.sleep(100);
+            }
+            assertFalse(player.isHlsActive(), "hold must close the window when nothing follows");
+        } finally {
+            player.onPresentationEnded();
+            System.clearProperty("airplay.ffmpeg.hls.headless");
+        }
+    }
+
+    @Test
+    void mirrorDuringDisconnectHoldDoesNotDropTheHeldFrame() {
+        System.setProperty("airplay.ffmpeg.hls.headless", "true");
+        FFmpegPlayer player = new FFmpegPlayer();
+        try {
+            player.onPlaylist("http://127.0.0.1:9/missing.m3u8");
+            player.onHlsClientDisconnected();
+            player.onVideoFormat(new VideoStreamInfo("deferred-remirror"));
+            player.onVideo(new byte[] {0, 0, 0, 1, 9});
+            assertTrue(player.isHlsActive(), "remirror during the disconnect hold must keep the held frame");
+            assertFalse(player.isVideoProcessAlive(), "mirror stays buffered until the hold commits");
+        } finally {
+            player.onPresentationEnded();
+            System.clearProperty("airplay.ffmpeg.hls.headless");
+        }
+    }
+
+    @Test
     void mirrorDuringHoldDoesNotOpenAWindowOrDropTheItem() {
         System.setProperty("airplay.ffmpeg.hls.headless", "true");
         FFmpegPlayer player = new FFmpegPlayer();

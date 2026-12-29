@@ -46,6 +46,7 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
+import com.github.serezhka.airplay.app.common.hls.HlsPlaybackClock;
 import com.github.serezhka.airplay.app.common.hls.HlsPlaybackMath;
 import com.github.serezhka.airplay.server.internal.handler.session.HlsCdnProxy;
 
@@ -128,10 +129,7 @@ final class MseMediaServer implements AutoCloseable {
     private volatile int activeHlsEpoch;
     private volatile boolean hlsPaused;
     private volatile boolean hlsEnded;
-    private volatile double positionBaseSeconds;
-    private volatile long positionAnchorNanos;
-    private volatile double scrubHoldSeconds = -1;
-    private volatile long scrubHoldUntilNanos;
+    private final HlsPlaybackClock clock = new HlsPlaybackClock();
 
     private volatile Runnable onEnded = () -> {};
     private volatile Runnable onPresented = () -> {};
@@ -408,9 +406,7 @@ final class MseMediaServer implements AutoCloseable {
         hlsPaused = false;
         hlsEnded = false;
         mediaDurationHint = 0;
-        positionBaseSeconds = 0;
-        positionAnchorNanos = System.nanoTime();
-        scrubHoldSeconds = -1;
+        clock.start(0);
         // Publish rate=1 immediately — waiting for hls.js readyState made YouTube /stop
         // the item before the first frame (black Chrome on the next video).
         lastPlayback.set(new PlaybackSnapshot(0, 0, 1, "hls"));
@@ -450,13 +446,11 @@ final class MseMediaServer implements AutoCloseable {
 
     void pause() {
         if (hlsActive) {
-            positionBaseSeconds = currentHlsPositionSeconds();
-            positionAnchorNanos = 0;
+            clock.pause();
             hlsPaused = true;
-            scrubHoldSeconds = -1;
             double dur = hlsDurationSeconds();
-            lastPlayback.set(new PlaybackSnapshot(dur, positionBaseSeconds, 0, "hls"));
-            log.debug("MSE HLS pause at {}s", positionBaseSeconds);
+            lastPlayback.set(new PlaybackSnapshot(dur, clock.positionSeconds(), 0, "hls"));
+            log.debug("MSE HLS pause at {}s", clock.positionSeconds());
         }
         sendControl("{\"cmd\":\"pause\"}");
     }
@@ -464,10 +458,10 @@ final class MseMediaServer implements AutoCloseable {
     void resume() {
         if (hlsActive && !hlsEnded) {
             hlsPaused = false;
-            positionAnchorNanos = System.nanoTime();
+            clock.resume();
             double dur = hlsDurationSeconds();
-            lastPlayback.set(new PlaybackSnapshot(dur, positionBaseSeconds, 1, "hls"));
-            log.debug("MSE HLS resume from {}s", positionBaseSeconds);
+            lastPlayback.set(new PlaybackSnapshot(dur, clock.positionSeconds(), 1, "hls"));
+            log.debug("MSE HLS resume from {}s", clock.positionSeconds());
         }
         sendControl("{\"cmd\":\"resume\"}");
     }
@@ -478,13 +472,10 @@ final class MseMediaServer implements AutoCloseable {
             return;
         }
         if (hlsActive) {
-            positionBaseSeconds = seconds;
-            positionAnchorNanos = System.nanoTime();
             // Match GST: scrub leaves the transport playing (leading rate=0 is not a pause).
             hlsPaused = false;
             hlsEnded = false;
-            scrubHoldSeconds = seconds;
-            scrubHoldUntilNanos = System.nanoTime() + 1_500_000_000L;
+            clock.seek(seconds);
             double dur = hlsDurationSeconds();
             lastPlayback.set(new PlaybackSnapshot(dur, seconds, 1, "hls"));
             log.debug("MSE HLS seek to {}s", seconds);
@@ -515,7 +506,13 @@ final class MseMediaServer implements AutoCloseable {
     void noteMediaDuration(double seconds) {
         if (seconds > mediaDurationHint) {
             mediaDurationHint = seconds;
+            clock.setDurationSeconds(seconds);
         }
+    }
+
+    /** Test hook: first picture arrived, start the shared HLS clock. */
+    void noteHlsPresented() {
+        clock.notePresented();
     }
 
     boolean isHlsActive() {
@@ -530,9 +527,7 @@ final class MseMediaServer implements AutoCloseable {
         hlsActive = false;
         hlsPaused = false;
         hlsEnded = false;
-        positionBaseSeconds = 0;
-        positionAnchorNanos = 0;
-        scrubHoldSeconds = -1;
+        clock.stop();
         if (resetSnapshot) {
             lastHlsPlaylistUri = null;
             lastPlayback.set(new PlaybackSnapshot(0, 0, 0, "idle"));
@@ -545,20 +540,11 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     double currentHlsPositionSeconds() {
-        if (scrubHoldSeconds >= 0 && System.nanoTime() < scrubHoldUntilNanos) {
-            return scrubHoldSeconds;
-        }
-        scrubHoldSeconds = -1;
-        if (hlsPaused || hlsEnded || positionAnchorNanos == 0) {
-            return Math.max(0, positionBaseSeconds);
-        }
-        double elapsed = (System.nanoTime() - positionAnchorNanos) / 1_000_000_000.0;
-        double wall = Math.max(0, positionBaseSeconds + elapsed);
         double dur = hlsDurationSeconds();
         if (dur > 0) {
-            wall = Math.min(wall, dur);
+            clock.setDurationSeconds(dur);
         }
-        return wall;
+        return clock.positionSeconds();
     }
 
     void sendNal(byte[] nal) {
@@ -1066,6 +1052,7 @@ final class MseMediaServer implements AutoCloseable {
             return;
         }
         if (payload.contains("\"event\":\"presented\"")) {
+            clock.notePresented();
             onPresented.run();
             return;
         }
@@ -1077,11 +1064,12 @@ final class MseMediaServer implements AutoCloseable {
             hlsPaused = true;
             double dur = hlsDurationSeconds();
             if (dur <= 0) {
-                dur = Math.max(positionBaseSeconds, currentHlsPositionSeconds());
+                dur = currentHlsPositionSeconds();
             }
-            positionBaseSeconds = dur;
-            positionAnchorNanos = 0;
-            scrubHoldSeconds = -1;
+            if (dur > 0) {
+                clock.setDurationSeconds(dur);
+            }
+            clock.markEnded();
             if (dur > 0) {
                 lastPlayback.set(new PlaybackSnapshot(dur, dur, 1, "hls"));
             }
@@ -1110,14 +1098,13 @@ final class MseMediaServer implements AutoCloseable {
             // forever on wall-clock alone — but never while scrubbing or before first media.
             // A segmented reload can report an earlier currentTime; walking /playback-info
             // backward makes the sender timeline jump behind the picture.
-            if (!hlsPaused && !hlsEnded && scrubHoldSeconds < 0 && position > 0.5) {
+            if (!hlsPaused && !hlsEnded && position > 0.05) {
                 double reported = currentHlsPositionSeconds();
-                if (position + 0.35 < reported) {
-                    log.debug("MSE HLS clock ignored backward sample {} < {}", position, reported);
-                    return;
+                if (!clock.noteMediaSample(position)) {
+                    if (position + HlsPlaybackClock.BACKWARD_SLACK_SECONDS < reported) {
+                        log.debug("MSE HLS clock ignored backward sample {} < {}", position, reported);
+                    }
                 }
-                positionBaseSeconds = position;
-                positionAnchorNanos = System.nanoTime();
             }
             return;
         }

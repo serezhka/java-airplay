@@ -22,6 +22,7 @@ final class ChromiumHost implements AutoCloseable {
     private final Path userData;
     private volatile Process process;
     private volatile String browserBin;
+    private volatile boolean headlessMode;
 
     ChromiumHost(String pageUrl) throws IOException {
         this.pageUrl = pageUrl;
@@ -44,22 +45,40 @@ final class ChromiumHost implements AutoCloseable {
      * Ensure a browser is running. Returns true if a new process was started.
      */
     synchronized boolean ensureAlive() throws IOException {
-        if (isAlive()) {
+        return ensureAlive(headless());
+    }
+
+    /**
+     * Start Chromium in the requested mode. Audio-only uses headless so no fullscreen
+     * window appears; mirror / HLS use a headed fullscreen window.
+     */
+    synchronized boolean ensureAlive(boolean headless) throws IOException {
+        boolean wantHeadless = headless || headless();
+        if (isAlive() && headlessMode == wantHeadless) {
             return false;
         }
         if (!browserAvailable()) {
             throw new IllegalStateException(
                     "No Chromium/Chrome found (needed for MSE). Install a browser or set -Dairplay.mse.browser=");
         }
-        log.info("MSE Chromium launching url={}", pageUrl);
+        if (isAlive()) {
+            log.info("MSE Chromium switching to {} mode", wantHeadless ? "headless" : "headed");
+        } else {
+            log.info("MSE Chromium launching url={} headless={}", pageUrl, wantHeadless);
+        }
         destroyQuietly();
+        headlessMode = wantHeadless;
         startProcess();
         return true;
     }
 
+    boolean isHeadless() {
+        return headlessMode;
+    }
+
     /** Kill and start fresh (e.g. process alive but control WebSocket gone). */
     synchronized void restart() throws IOException {
-        log.warn("MSE Chromium restart url={}", pageUrl);
+        log.warn("MSE Chromium restart url={} headless={}", pageUrl, headlessMode);
         destroyQuietly();
         startProcess();
     }
@@ -69,7 +88,7 @@ final class ChromiumHost implements AutoCloseable {
     }
 
     private void startProcess() throws IOException {
-        List<String> cmd = buildLaunchCommand(browserBin, userData, pageUrl, headless());
+        List<String> cmd = buildLaunchCommand(browserBin, userData, pageUrl, headlessMode || headless());
         ProcessBuilder pb = new ProcessBuilder(cmd);
         applyBrowserEnv(pb);
         pb.redirectErrorStream(true);

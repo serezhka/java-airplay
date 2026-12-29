@@ -76,6 +76,8 @@ public class MsePlayer implements Playback, AutoCloseable {
     private volatile AudioStreamInfo lastAudioFormat;
     private volatile boolean audioConfigured;
     private volatile long lastAudioDiscontinuityNanos;
+    /** Audio-only sessions run Chromium headless; mirror / HLS need a fullscreen window. */
+    private volatile boolean browserHeadless;
 
     public MsePlayer() {
         this(60);
@@ -115,9 +117,14 @@ public class MsePlayer implements Playback, AutoCloseable {
      * {@link MseMediaServer} buffers NALs and resyncs {@code startMirror} when /control connects.
      */
     private void ensureBrowserAsync() {
+        ensureBrowserAsync(browserHeadless);
+    }
+
+    private void ensureBrowserAsync(boolean headless) {
         if (browserFailed || !browserAvailable) {
             return;
         }
+        browserHeadless = headless;
         browserExecutor.execute(this::ensureBrowser);
     }
 
@@ -126,12 +133,14 @@ public class MsePlayer implements Playback, AutoCloseable {
             return;
         }
         try {
-            if (chromium.isAlive() && media.hasControlClient()) {
+            boolean wantHeadless = browserHeadless
+                    || Boolean.parseBoolean(System.getProperty("airplay.mse.headless", "false"));
+            if (chromium.isAlive() && media.hasControlClient() && chromium.isHeadless() == wantHeadless) {
                 return;
             }
-            if (!chromium.isAlive()) {
+            if (!chromium.isAlive() || chromium.isHeadless() != wantHeadless) {
                 media.resetPageReady();
-                chromium.ensureAlive();
+                chromium.ensureAlive(wantHeadless);
                 watchPageReadyAsync();
                 return;
             }
@@ -210,14 +219,16 @@ public class MsePlayer implements Playback, AutoCloseable {
 
     @Override
     public void preparePresentation() {
-        // Pair-verify path: start Chromium early without blocking the pair response.
-        ensureBrowserAsync();
+        // Pair-verify does not know yet whether this is Music or a picture.
+        // Starting fullscreen here opened Chrome for audio-only sessions.
     }
 
     @Override
     public void onVideoFormat(VideoStreamInfo videoStreamInfo) {
         // Kick Chromium off-thread; {@link #awaitPresentationReady} gates the video port.
-        ensureBrowserAsync();
+        ensureBrowserAsync(false);
+        // The page already holds the last HLS frame. Start mirror now so VIDEO SETUP
+        // is not gated; the hold canvas stays until the first mirror frame.
         media.stopHls();
         media.startMirror(fps);
         log.info("MSE mirror started for {} (browserReady={} controlClients={})",
@@ -277,7 +288,9 @@ public class MsePlayer implements Playback, AutoCloseable {
         if (audioCompressionType == null) {
             return;
         }
-        ensureBrowserAsync();
+        // Mirror / HLS already have a picture window. Music alone must not open one.
+        boolean audioOnly = !media.isMirrorActive() && !media.isHlsActive();
+        ensureBrowserAsync(audioOnly);
         applyAudioConfigure(audioStreamInfo, audioCompressionType, false);
     }
 
@@ -394,7 +407,7 @@ public class MsePlayer implements Playback, AutoCloseable {
 
     @Override
     public void onPlaylist(String playlistUri) {
-        ensureBrowserAsync();
+        ensureBrowserAsync(false);
         audioConfigured = false;
         audioCompressionType = null;
         media.stopMirror();
@@ -405,8 +418,16 @@ public class MsePlayer implements Playback, AutoCloseable {
     @Override
     public void onPlaylistRemoved() {
         // /stop / playlistRemove — remirror may follow on the same AirPlay session.
+        // stopHls captures the last frame on the page before the video element is cleared.
         media.stopHls();
         log.info("MSE HLS removed");
+    }
+
+    @Override
+    public void onHlsClientDisconnected() {
+        // Same hold as playlistRemove: the page keeps the last frame until mirror covers it.
+        onPlaylistRemoved();
+        log.info("MSE HLS client disconnected, playback stopped");
     }
 
     @Override
@@ -491,6 +512,14 @@ public class MsePlayer implements Playback, AutoCloseable {
 
     boolean isHlsActive() {
         return media.isHlsActive();
+    }
+
+    boolean isBrowserHeadless() {
+        return chromium.isHeadless();
+    }
+
+    boolean isBrowserAlive() {
+        return chromium.isAlive();
     }
 
     boolean isAudioDecoderOpen() {

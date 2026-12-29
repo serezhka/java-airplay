@@ -1,16 +1,16 @@
-package com.github.serezhka.airplay.app.gstreamer;
+package com.github.serezhka.airplay.app.common.handoff;
 
 /**
  * What to do with the picture when a streamed item changes or screen mirror starts.
  * <p>
  * A video change removes the playlist, briefly opens mirror, then plays the next item.
- * Tearing the HLS window down for that gap flashes black. Hold the last frame and let a
- * following playlist replace the URI in place. A real mirror (no next item) wins after a
+ * Tearing the picture down for that gap flashes the desktop. Hold the last frame and let a
+ * following playlist replace the item in place. A real mirror (no next item) wins after a
  * short grace. A disconnect with nothing after the hold clears the picture.
  */
-final class PictureHandoff {
+public final class PictureHandoff {
 
-    enum Action {
+    public enum Action {
         STOP_NOW,
         HOLD_HLS,
         SHOW_MIRROR,
@@ -26,7 +26,7 @@ final class PictureHandoff {
     private boolean mirrorWaiting;
     private boolean mirrorShown;
 
-    Action onPlaylist() {
+    public Action onPlaylist() {
         Action hide = mirrorShown ? Action.HIDE_MIRROR : Action.IGNORE;
         holding = false;
         mirrorWaiting = false;
@@ -35,7 +35,7 @@ final class PictureHandoff {
         return hide;
     }
 
-    Action onPlaylistRemoved() {
+    public Action onPlaylistRemoved() {
         if (!hlsUp) {
             return Action.STOP_NOW;
         }
@@ -43,7 +43,7 @@ final class PictureHandoff {
         return Action.HOLD_HLS;
     }
 
-    Action onMirrorFormat() {
+    public Action onMirrorFormat() {
         if (hlsUp || holding) {
             mirrorWaiting = true;
             return Action.DEFER_MIRROR;
@@ -54,7 +54,7 @@ final class PictureHandoff {
         return Action.SHOW_MIRROR;
     }
 
-    Action onMirrorGraceElapsed() {
+    public Action onMirrorGraceElapsed() {
         if (!mirrorWaiting) {
             return Action.IGNORE;
         }
@@ -65,7 +65,7 @@ final class PictureHandoff {
         return Action.COMMIT_MIRROR;
     }
 
-    Action onHoldElapsed() {
+    public Action onHoldElapsed() {
         if (!holding) {
             return Action.IGNORE;
         }
@@ -78,12 +78,19 @@ final class PictureHandoff {
     }
 
     /** Mirror socket closed or torn down before it took the screen. */
-    Action onMirrorDisconnected() {
+    public Action onMirrorDisconnected() {
         mirrorWaiting = false;
         if (!mirrorShown) {
             return Action.IGNORE;
         }
         mirrorShown = false;
         return Action.HIDE_MIRROR;
+    }
+
+    public void reset() {
+        hlsUp = false;
+        holding = false;
+        mirrorWaiting = false;
+        mirrorShown = false;
     }
 }

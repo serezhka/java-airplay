@@ -1,5 +1,6 @@
 package com.github.serezhka.airplay.app.gstreamer.hls;
 
+import com.github.serezhka.airplay.app.common.hls.HlsPlaybackClock;
 import com.github.serezhka.airplay.app.common.hls.HlsPlaybackMath;
 import com.github.serezhka.airplay.app.gstreamer.clock.ScrubClock;
 import com.github.serezhka.airplay.app.gstreamer.display.GstFullscreenWindow;
@@ -83,8 +84,7 @@ public final class GstHlsPipeline {
     private ScheduledFuture<?> endWatch;
     private volatile boolean paused;
     private volatile boolean ended;
-    private volatile double positionBaseSeconds;
-    private volatile long positionAnchorNanos;
+    private final HlsPlaybackClock clock = new HlsPlaybackClock();
     private volatile double playlistDurationSeconds;
     private volatile long lastEndedNotifyNanos;
     private volatile long startedAtNanos;
@@ -123,9 +123,7 @@ public final class GstHlsPipeline {
                 uri = playlistUri;
                 paused = false;
                 ended = false;
-                positionBaseSeconds = 0;
-                // Wall clock starts with the first picture, not with pipeline preroll.
-                positionAnchorNanos = 0;
+                clock.start(0);
                 startedAtNanos = System.nanoTime();
                 lastEndedNotifyNanos = 0;
                 mediaClockTrusted = false;
@@ -325,8 +323,7 @@ public final class GstHlsPipeline {
                 seekAttempts.set(0);
                 paused = false;
                 ended = false;
-                positionBaseSeconds = 0;
-                positionAnchorNanos = 0;
+                clock.stop();
                 playlistDurationSeconds = 0;
                 lastEndedNotifyNanos = 0;
                 startedAtNanos = 0;
@@ -367,10 +364,10 @@ public final class GstHlsPipeline {
         // Anchor on the position we already told the sender. A raw demux query
         // here is the earlier keyframe and would walk the timeline backward.
         double reported = currentPositionSeconds();
-        positionBaseSeconds = reported > 0 ? reported : positionBaseSeconds;
+        clock.pauseAt(reported);
         paused = true;
         pipeline.pause();
-        log.debug("HLS paused at {}s", positionBaseSeconds);
+        log.debug("HLS paused at {}s", clock.positionSeconds());
     }
 
     public void resume() {
@@ -380,8 +377,8 @@ public final class GstHlsPipeline {
         boolean wasPaused = paused;
         ended = false;
         paused = false;
-        positionAnchorNanos = System.nanoTime();
-        double pos = positionBaseSeconds;
+        clock.resume();
+        double pos = clock.positionSeconds();
         pipeline.play();
         // Flush seek after PAUSED→PLAYING so the picture does not stay frozen.
         // Only when leaving pause — never on redundant rate=1 while already playing.
@@ -401,8 +398,7 @@ public final class GstHlsPipeline {
             return;
         }
         ended = false;
-        positionBaseSeconds = positionSeconds;
-        positionAnchorNanos = System.nanoTime();
+        clock.seek(positionSeconds);
         // A caller asked for this position. Stop hiding the previous item's clock,
         // or a resume/start offset stays pinned at 0 and the sender seeks back.
         positionResetPending = false;
@@ -455,8 +451,7 @@ public final class GstHlsPipeline {
         uri = playlistUri;
         paused = false;
         ended = false;
-        positionBaseSeconds = 0;
-        positionAnchorNanos = 0;
+        clock.start(0);
         startedAtNanos = System.nanoTime();
         lastEndedNotifyNanos = 0;
         mediaClockTrusted = false;
@@ -533,8 +528,7 @@ public final class GstHlsPipeline {
                 positionResetPending = false;
                 acceptResetAfterNanos = 0;
                 scrubClock.clear();
-                positionBaseSeconds = gst;
-                positionAnchorNanos = System.nanoTime();
+                clock.latch(gst);
                 return;
             }
             positionResetSawLow = true;
@@ -595,7 +589,7 @@ public final class GstHlsPipeline {
         }
         if (ended) {
             double dur = durationSeconds();
-            return dur > 0 ? dur : positionBaseSeconds;
+            return dur > 0 ? dur : clock.positionSeconds();
         }
         maybeTrustWallClockFallback();
         double pos = scrubClock.report(rawPositionSeconds(), wallClockSeconds());
@@ -609,8 +603,8 @@ public final class GstHlsPipeline {
         if (seek != null && seek >= 0.05) {
             return seek;
         }
-        if (positionBaseSeconds >= 0.05) {
-            return positionBaseSeconds;
+        if (clock.positionSeconds() >= 0.05) {
+            return clock.positionSeconds();
         }
         return 0;
     }
@@ -668,13 +662,10 @@ public final class GstHlsPipeline {
     }
 
     private double wallClockSeconds() {
-        if (paused || positionAnchorNanos == 0) {
-            return positionBaseSeconds;
+        if (playlistDurationSeconds > 0) {
+            clock.setDurationSeconds(playlistDurationSeconds);
         }
-        double elapsed = (System.nanoTime() - positionAnchorNanos) / 1_000_000_000.0;
-        double wall = Math.max(0, positionBaseSeconds + elapsed);
-        double playlist = playlistDurationSeconds;
-        return playlist > 0 ? Math.min(wall, playlist) : wall;
+        return clock.positionSeconds();
     }
 
     private double rawPositionSeconds() {
@@ -692,12 +683,7 @@ public final class GstHlsPipeline {
         if (!mediaClockTrusted) {
             return 0;
         }
-        if (paused || positionAnchorNanos == 0) {
-            return positionBaseSeconds;
-        }
-        double elapsed = (System.nanoTime() - positionAnchorNanos) / 1_000_000_000.0;
-        double wall = Math.max(0, positionBaseSeconds + elapsed);
-        return playlist > 0 ? Math.min(wall, playlist) : wall;
+        return wallClockSeconds();
     }
 
     /**
@@ -725,8 +711,8 @@ public final class GstHlsPipeline {
             return;
         }
         mediaClockTrusted = true;
-        if (positionAnchorNanos == 0) {
-            positionAnchorNanos = System.nanoTime();
+        if (!clock.isPresented()) {
+            clock.notePresented();
         }
         log.debug("HLS media clock trusted ({})", reason);
     }
@@ -742,8 +728,9 @@ public final class GstHlsPipeline {
         cancelEndWatch();
         double dur = durationSeconds();
         if (dur > 0) {
-            positionBaseSeconds = dur;
+            clock.setDurationSeconds(dur);
         }
+        clock.markEnded();
         // Local player stop at item end.
         // Do not call Playback.onPause — that emits reverse "paused"
         // and the sender treats it as a user pause (blocks playlistRemove).
@@ -792,7 +779,7 @@ public final class GstHlsPipeline {
             return;
         }
         // Preroll must not be published as playback time. The picture is the start mark.
-        positionAnchorNanos = System.nanoTime();
+        clock.notePresented();
         trustMediaClock("first-picture");
         log.info("HLS first picture");
         try {
@@ -843,8 +830,7 @@ public final class GstHlsPipeline {
             pendingSeekSeconds = null;
             seekAttempts.set(0);
             cancelSeekRetry();
-            positionBaseSeconds = 0;
-            positionAnchorNanos = System.nanoTime();
+            clock.latch(0);
             log.debug("Skipping no-op HLS seek to {}s ({})", seek, reason);
             return;
         }
@@ -862,8 +848,7 @@ public final class GstHlsPipeline {
             pendingSeekSeconds = null;
             seekAttempts.set(0);
             cancelSeekRetry();
-            positionBaseSeconds = seek;
-            positionAnchorNanos = System.nanoTime();
+            clock.seek(seek);
             if (!paused) {
                 pipe.play();
             }

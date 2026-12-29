@@ -160,9 +160,15 @@ class MseMediaServerTest {
             assertEquals(0.0, start.position(), 0.05);
 
             Thread.sleep(300);
+            MseMediaServer.PlaybackSnapshot beforePicture = server.playback();
+            assertEquals(1.0, beforePicture.rate(), 0.001);
+            assertEquals(0.0, beforePicture.position(), 0.05, "clock must stay at the start until the picture");
+
+            server.noteHlsPresented();
+            Thread.sleep(250);
             MseMediaServer.PlaybackSnapshot advancing = server.playback();
             assertEquals(1.0, advancing.rate(), 0.001);
-            assertTrue(advancing.position() >= 0.2, "wall clock should advance while playing");
+            assertTrue(advancing.position() >= 0.15, "wall clock should advance after the picture");
 
             server.pause();
             double pausedAt = server.playback().position();

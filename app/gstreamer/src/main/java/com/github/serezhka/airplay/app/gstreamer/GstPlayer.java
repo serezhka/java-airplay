@@ -1,5 +1,6 @@
 package com.github.serezhka.airplay.app.gstreamer;
 
+import com.github.serezhka.airplay.app.common.handoff.PictureHandoff;
 import com.github.serezhka.airplay.app.common.hls.HlsPlaybackMath;
 import com.github.serezhka.airplay.app.common.support.NativeProcessLog;
 import com.github.serezhka.airplay.app.gstreamer.display.GstFullscreenWindow;

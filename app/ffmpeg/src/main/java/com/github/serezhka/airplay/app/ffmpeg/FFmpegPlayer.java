@@ -1,5 +1,6 @@
 package com.github.serezhka.airplay.app.ffmpeg;
 
+import com.github.serezhka.airplay.app.common.handoff.PictureHandoff;
 import com.github.serezhka.airplay.app.common.hls.HlsPlaybackMath;
 import com.github.serezhka.airplay.app.common.support.NativeProcessLog;
 import com.github.serezhka.airplay.app.ffmpeg.audio.FfplayPcmSink;
@@ -35,6 +36,7 @@ public class FFmpegPlayer implements Playback {
 
     private final int fps;
     private final FfmpegHlsPipeline hls = new FfmpegHlsPipeline();
+    private final PictureHandoff handoff = new PictureHandoff();
     private final ScheduledExecutorService handoffExec = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "ffmpeg-handoff");
         thread.setDaemon(true);
@@ -89,6 +91,7 @@ public class FFmpegPlayer implements Playback {
 
     @Override
     public void onVideoFormat(VideoStreamInfo videoStreamInfo) {
+        handoff.onMirrorFormat();
         if (holdingHls) {
             // A following playlist usually arrives within the hold. Starting mirror
             // now would cover the held frame and then close it again.
@@ -154,6 +157,7 @@ public class FFmpegPlayer implements Playback {
     public void onPresentationEnded() {
         holdGen.incrementAndGet();
         holdingHls = false;
+        handoff.reset();
         discardDeferred();
         hls.stop();
         synchronized (videoLock) {
@@ -219,6 +223,7 @@ public class FFmpegPlayer implements Playback {
     public void onPlaylist(String playlistUri) {
         holdGen.incrementAndGet();
         holdingHls = false;
+        handoff.onPlaylist();
         discardDeferred();
         Double seek = pendingStartSeekSeconds;
         pendingStartSeekSeconds = null;
@@ -236,6 +241,7 @@ public class FFmpegPlayer implements Playback {
         // a real mirror wins after the hold; otherwise the window closes.
         hls.pause();
         holdingHls = true;
+        handoff.onPlaylistRemoved();
         long gen = holdGen.incrementAndGet();
         handoffExec.schedule(() -> holdElapsed(gen), HLS_HOLD_MS, TimeUnit.MILLISECONDS);
     }
@@ -243,8 +249,13 @@ public class FFmpegPlayer implements Playback {
     @Override
     public void onHlsClientDisconnected() {
         pendingStartSeekSeconds = null;
+        // Keep the last frame. Destroying ffplay here opens the desktop until mirror maps.
+        // Pause stops the clip; the window stays until mirror covers it or the hold ends.
+        if (hls.isActive() && !hls.isEnded()) {
+            hls.pause();
+        }
         holdingHls = true;
-        hls.stop();
+        handoff.onPlaylistRemoved();
         long gen = holdGen.incrementAndGet();
         handoffExec.schedule(() -> holdElapsed(gen), HLS_HOLD_MS, TimeUnit.MILLISECONDS);
         log.info("HLS client disconnected, playback stopped");
@@ -412,11 +423,15 @@ public class FFmpegPlayer implements Playback {
         synchronized (videoLock) {
             startMirror = deferredVideo != null;
         }
+        PictureHandoff.Action elapsed = handoff.onHoldElapsed();
         if (!startMirror) {
-            hls.stop();
+            if (elapsed == PictureHandoff.Action.CLEAR || hls.isActive()) {
+                hls.stop();
+            }
             releaseCoverAfter(0);
             return;
         }
+        handoff.onMirrorGraceElapsed();
         synchronized (videoLock) {
             beginMirrorLocked();
             ByteArrayOutputStream buffered = deferredVideo;

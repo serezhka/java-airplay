@@ -44,7 +44,8 @@ class MsePlayerPresentationLifecycleTest {
 
             player.onPlaylistRemoved();
             assertFalse(player.isHlsActive());
-            // Remirror on the same AirPlay session.
+            // Remirror on the same AirPlay session. The page keeps the last frame
+            // until the first mirror picture.
             player.onVideoFormat(new VideoStreamInfo("lifecycle-remirror"));
             assertTrue(player.isMirrorActive());
         }
@@ -65,6 +66,19 @@ class MsePlayerPresentationLifecycleTest {
             }
             assertFalse(player.isHlsActive());
             assertFalse(player.isMirrorActive());
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void clientDisconnectKeepsHoldThenRemirrorCommits() throws Exception {
+        try (MsePlayer player = new MsePlayer(30)) {
+            player.onPlaylist("http://127.0.0.1/playlist/master.m3u8?session=t");
+            assertTrue(player.isHlsActive());
+            player.onHlsClientDisconnected();
+            assertFalse(player.isHlsActive());
+            player.onVideoFormat(new VideoStreamInfo("disconnect-remirror"));
+            assertTrue(player.isMirrorActive(), "remirror must start without closing the presentation");
         }
     }
 
