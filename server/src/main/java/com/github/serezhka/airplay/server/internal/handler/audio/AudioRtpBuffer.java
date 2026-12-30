@@ -69,9 +69,7 @@ final class AudioRtpBuffer {
         if (info.seq().isPresent()) {
             dropped += reanchorAtSeq(info.seq().get());
         } else if (info.rtpTime().isPresent() && nextRead >= 0) {
-            while (nextRead != writeNext && state[idx(nextRead)] == EMPTY) {
-                nextRead = succ(nextRead);
-            }
+            skipEmptyAtHead();
         }
         return dropped;
     }
@@ -135,13 +133,18 @@ final class AudioRtpBuffer {
     }
 
     Optional<AudioPacket> pollReady() {
-        if (nextRead < 0 || state[idx(nextRead)] != READY) {
+        if (nextRead < 0) {
+            return Optional.empty();
+        }
+        skipEmptyAtHead();
+        if (state[idx(nextRead)] != READY) {
             return Optional.empty();
         }
         int seq = nextRead;
         AudioPacket packet = packets[idx(seq)];
         clear(seq);
         nextRead = succ(seq);
+        skipEmptyAtHead();
         return Optional.ofNullable(packet);
     }
 
@@ -151,19 +154,40 @@ final class AudioRtpBuffer {
      * @return number of sequences skipped (0 if still waiting)
      */
     int skipExpiredMissing(long nowNs) {
-        if (nextRead < 0 || state[idx(nextRead)] != MISSING) {
+        if (nextRead < 0) {
+            return 0;
+        }
+        skipEmptyAtHead();
+        if (state[idx(nextRead)] != MISSING) {
             return 0;
         }
         if (nowNs - missingSinceNs[idx(nextRead)] < GIVE_UP_NS) {
             return 0;
         }
         int skipped = 0;
-        while (skipped < CAPACITY && state[idx(nextRead)] == MISSING) {
+        while (skipped < CAPACITY && nextRead != writeNext && state[idx(nextRead)] == MISSING) {
             clear(nextRead);
             nextRead = succ(nextRead);
             skipped++;
         }
+        skipEmptyAtHead();
         return skipped;
+    }
+
+    /** True when the read head is a hole that still has later packets behind it. */
+    boolean headMissing() {
+        if (nextRead < 0) {
+            return false;
+        }
+        skipEmptyAtHead();
+        return nextRead != writeNext && state[idx(nextRead)] == MISSING;
+    }
+
+    long missingHeadAgeNs(long nowNs) {
+        if (!headMissing()) {
+            return 0L;
+        }
+        return Math.max(0L, nowNs - missingSinceNs[idx(nextRead)]);
     }
 
     int nextRead() {
@@ -220,15 +244,18 @@ final class AudioRtpBuffer {
                     clear(seq);
                     dropped++;
                 }
-            } else if (state[i] == MISSING) {
-                clear(seq);
-                dropped++;
             }
+            // MISSING slots have no timestamp. Leave them so a hole cannot become an
+            // EMPTY stall in front of later READY packets; give-up still skips them.
         }
-        while (nextRead != writeNext && state[idx(nextRead)] == EMPTY) {
+        skipEmptyAtHead();
+        return dropped;
+    }
+
+    private void skipEmptyAtHead() {
+        while (nextRead >= 0 && nextRead != writeNext && state[idx(nextRead)] == EMPTY) {
             nextRead = succ(nextRead);
         }
-        return dropped;
     }
 
     private void placeReady(int seq, AudioPacket packet) {

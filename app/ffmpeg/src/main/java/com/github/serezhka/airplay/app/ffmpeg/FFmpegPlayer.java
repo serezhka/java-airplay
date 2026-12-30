@@ -26,8 +26,6 @@ import java.util.concurrent.atomic.AtomicLong;
 public class FFmpegPlayer implements Playback {
 
     private static final long VIDEO_FLUSH_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(8);
-    /** How long a removed item keeps its fullscreen window before a real mirror or a clear. */
-    private static final long HLS_HOLD_MS = 3_000;
     /** Let the next fullscreen window map before the previous ffplay is destroyed. */
     private static final long WINDOW_COVER_MS = 400;
     /** Safety: a parked mirror window must not stay up if the next picture never arrives. */
@@ -48,7 +46,6 @@ public class FFmpegPlayer implements Playback {
     private final Object videoLock = new Object();
     private final Object audioLock = new Object();
     private volatile Playback.Observer observer = Playback.Observer.NONE;
-    private volatile boolean holdingHls;
     private Process h264Process;
     private OutputStream h264Out;
     /** Mirror bytes received while the HLS window is being held. */
@@ -91,16 +88,22 @@ public class FFmpegPlayer implements Playback {
 
     @Override
     public void onVideoFormat(VideoStreamInfo videoStreamInfo) {
-        handoff.onMirrorFormat();
-        if (holdingHls) {
+        if (handoff.onMirrorFormat() == PictureHandoff.Action.DEFER_MIRROR) {
             // A following playlist usually arrives within the hold. Starting mirror
             // now would cover the held frame and then close it again.
             synchronized (videoLock) {
                 deferredVideo = new ByteArrayOutputStream();
             }
+            if (!handoff.isHolding()) {
+                long gen = holdGen.incrementAndGet();
+                handoffExec.schedule(() -> deferredMirrorElapsed(gen),
+                        PictureHandoff.MIRROR_GRACE_MS, TimeUnit.MILLISECONDS);
+            }
             return;
         }
+        discardDeferred();
         beginMirror();
+        releaseCoverAfter(WINDOW_COVER_MS);
         if (hls.isActive()) {
             scheduleReleaseHls();
         }
@@ -136,6 +139,8 @@ public class FFmpegPlayer implements Playback {
 
     @Override
     public void onVideoSrcDisconnect() {
+        discardDeferred();
+        handoff.onMirrorDisconnected();
         Process frozen;
         OutputStream frozenOut;
         synchronized (videoLock) {
@@ -156,7 +161,6 @@ public class FFmpegPlayer implements Playback {
     @Override
     public void onPresentationEnded() {
         holdGen.incrementAndGet();
-        holdingHls = false;
         handoff.reset();
         discardDeferred();
         hls.stop();
@@ -222,7 +226,6 @@ public class FFmpegPlayer implements Playback {
     @Override
     public void onPlaylist(String playlistUri) {
         holdGen.incrementAndGet();
-        holdingHls = false;
         handoff.onPlaylist();
         discardDeferred();
         Double seek = pendingStartSeekSeconds;
@@ -240,10 +243,9 @@ public class FFmpegPlayer implements Playback {
         // Freeze the fullscreen window. The next item replaces it in place;
         // a real mirror wins after the hold; otherwise the window closes.
         hls.pause();
-        holdingHls = true;
         handoff.onPlaylistRemoved();
         long gen = holdGen.incrementAndGet();
-        handoffExec.schedule(() -> holdElapsed(gen), HLS_HOLD_MS, TimeUnit.MILLISECONDS);
+        handoffExec.schedule(() -> holdElapsed(gen), PictureHandoff.HOLD_MS, TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -254,11 +256,10 @@ public class FFmpegPlayer implements Playback {
         if (hls.isActive() && !hls.isEnded()) {
             hls.pause();
         }
-        holdingHls = true;
         handoff.onPlaylistRemoved();
         long gen = holdGen.incrementAndGet();
-        handoffExec.schedule(() -> holdElapsed(gen), HLS_HOLD_MS, TimeUnit.MILLISECONDS);
-        log.info("HLS client disconnected, playback stopped");
+        handoffExec.schedule(() -> holdElapsed(gen), PictureHandoff.HOLD_MS, TimeUnit.MILLISECONDS);
+        log.info("HLS client disconnected, last frame held");
     }
 
     @Override
@@ -330,6 +331,12 @@ public class FFmpegPlayer implements Playback {
     boolean isVideoProcessAlive() {
         synchronized (videoLock) {
             return h264Process != null && h264Process.isAlive();
+        }
+    }
+
+    boolean isCoverAlive() {
+        synchronized (coverLock) {
+            return cover != null && cover.isAlive();
         }
     }
 
@@ -414,17 +421,32 @@ public class FFmpegPlayer implements Playback {
         }, delay, TimeUnit.MILLISECONDS);
     }
 
+    private void deferredMirrorElapsed(long gen) {
+        if (holdGen.get() != gen) {
+            return;
+        }
+        boolean startMirror;
+        synchronized (videoLock) {
+            startMirror = deferredVideo != null && handoff.isMirrorWaiting();
+        }
+        if (!startMirror) {
+            discardDeferred();
+            return;
+        }
+        holdElapsed(gen);
+    }
+
     private void holdElapsed(long gen) {
         if (!holdGen.compareAndSet(gen, gen + 1)) {
             return;
         }
-        holdingHls = false;
         boolean startMirror;
         synchronized (videoLock) {
-            startMirror = deferredVideo != null;
+            startMirror = deferredVideo != null && handoff.isMirrorWaiting();
         }
         PictureHandoff.Action elapsed = handoff.onHoldElapsed();
         if (!startMirror) {
+            discardDeferred();
             if (elapsed == PictureHandoff.Action.CLEAR || hls.isActive()) {
                 hls.stop();
             }

@@ -284,7 +284,7 @@ public class HlsFcupService {
         String sessionId = session.getId();
         ScheduledFuture<?> future = scheduler.schedule(() -> {
             presentationFallbacks.remove(sessionId);
-            Session current = sessionManager.getSession(sessionId);
+            Session current = sessionManager.findSession(sessionId);
             if (current == null) {
                 return;
             }

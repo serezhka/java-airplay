@@ -30,6 +30,15 @@ class VideoHandlerTest {
         assertEquals(0, hides.get());
     }
 
+    @Test
+    void stoppedServerCloseDoesNotHidePicture() {
+        AtomicInteger hides = new AtomicInteger();
+        VideoHandler handler = new VideoHandler(null, playback(hides), 2, () -> 2, () -> false);
+        EmbeddedChannel channel = new EmbeddedChannel(handler);
+        channel.close();
+        assertEquals(0, hides.get());
+    }
+
     private static Playback playback(AtomicInteger hides) {
         return new Playback() {
             @Override

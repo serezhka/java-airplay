@@ -39,6 +39,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Slf4j
 public class GstPlayer implements Playback {
@@ -76,10 +77,7 @@ public class GstPlayer implements Playback {
         t.setDaemon(true);
         return t;
     });
-    /** Last frame stays up across a video change. Longer than a YouTube item swap, short enough to clear a dead session. */
-    private static final long HLS_HOLD_MS = 3_000;
-    /** Mirror that arrives during HLS waits this long for the next playlist before covering the picture. */
-    private static final long MIRROR_GRACE_MS = 3_000;
+    private final AtomicLong holdGen = new AtomicLong();
     private ScheduledFuture<?> hlsHoldTask;
     private ScheduledFuture<?> mirrorGraceTask;
     private final Object videoLock = new Object();
@@ -228,6 +226,7 @@ public class GstPlayer implements Playback {
         // here silences the track and the sender treats the dead audio port as pause.
         cancel(hlsHoldTask);
         hlsHoldTask = null;
+        holdGen.incrementAndGet();
         if (handoff.onMirrorFormat() == PictureHandoff.Action.DEFER_MIRROR) {
             // Decode into the stage, under the held frame. No second window.
             armMirrorPipeline(false);
@@ -241,14 +240,19 @@ public class GstPlayer implements Playback {
 
     private void rescheduleMirrorGrace() {
         cancel(mirrorGraceTask);
-        mirrorGraceTask = handoffExec.schedule(this::mirrorGraceElapsed, MIRROR_GRACE_MS, TimeUnit.MILLISECONDS);
+        long gen = holdGen.get();
+        mirrorGraceTask = handoffExec.schedule(() -> mirrorGraceElapsed(gen),
+                PictureHandoff.MIRROR_GRACE_MS, TimeUnit.MILLISECONDS);
     }
 
-    private void mirrorGraceElapsed() {
+    private void mirrorGraceElapsed(long gen) {
+        if (holdGen.get() != gen) {
+            return;
+        }
         if (!mirrorFrameReady && mirrorRevealWaits < 40) {
             // Keep the held frame until mirror has a picture to cut to.
             mirrorRevealWaits++;
-            mirrorGraceTask = handoffExec.schedule(this::mirrorGraceElapsed, 50, TimeUnit.MILLISECONDS);
+            mirrorGraceTask = handoffExec.schedule(() -> mirrorGraceElapsed(gen), 50, TimeUnit.MILLISECONDS);
             return;
         }
         mirrorRevealWaits = 0;
@@ -316,7 +320,16 @@ public class GstPlayer implements Playback {
         }
     }
 
-    private void holdElapsed() {
+    private void scheduleHold() {
+        cancel(hlsHoldTask);
+        long gen = holdGen.incrementAndGet();
+        hlsHoldTask = handoffExec.schedule(() -> holdElapsed(gen), PictureHandoff.HOLD_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void holdElapsed(long gen) {
+        if (holdGen.get() != gen) {
+            return;
+        }
         if (handoff.onHoldElapsed() != PictureHandoff.Action.CLEAR) {
             return;
         }
@@ -333,6 +346,7 @@ public class GstPlayer implements Playback {
     }
 
     private void cancelHandoffTasks() {
+        holdGen.incrementAndGet();
         cancel(hlsHoldTask);
         cancel(mirrorGraceTask);
         hlsHoldTask = null;
@@ -372,11 +386,17 @@ public class GstPlayer implements Playback {
             GstFullscreenWindow.holdStill();
         }
         stopMirrorPipeline(false);
+        if (handoff.isHolding()) {
+            // The brief item-change mirror cancelled the hold timer. Put it back
+            // so a dead session cannot leave the last frame up forever.
+            scheduleHold();
+        }
     }
 
     @Override
     public void onPresentationEnded() {
         cancelHandoffTasks();
+        handoff.reset();
         hls.stop();
         stopMirrorPipeline(true);
     }
@@ -461,7 +481,12 @@ public class GstPlayer implements Playback {
 
     @Override
     public void onPlaylist(String playlistUri) {
-        if (handoff.onPlaylist() == PictureHandoff.Action.HIDE_MIRROR) {
+        PictureHandoff.Action hide = handoff.onPlaylist();
+        boolean mirrorArmed;
+        synchronized (videoLock) {
+            mirrorArmed = videoAccepting;
+        }
+        if (hide == PictureHandoff.Action.HIDE_MIRROR || mirrorArmed) {
             GstFullscreenWindow.holdStill();
             stopMirrorPipeline(false);
         }
@@ -474,8 +499,7 @@ public class GstPlayer implements Playback {
         if (handoff.onPlaylistRemoved() == PictureHandoff.Action.HOLD_HLS) {
             GstFullscreenWindow.holdStill();
             hls.pause();
-            cancel(hlsHoldTask);
-            hlsHoldTask = handoffExec.schedule(this::holdElapsed, HLS_HOLD_MS, TimeUnit.MILLISECONDS);
+            scheduleHold();
             return;
         }
         hls.stop();
@@ -487,8 +511,7 @@ public class GstPlayer implements Playback {
         GstFullscreenWindow.holdStill();
         hls.stop();
         handoff.onPlaylistRemoved();
-        cancel(hlsHoldTask);
-        hlsHoldTask = handoffExec.schedule(this::holdElapsed, HLS_HOLD_MS, TimeUnit.MILLISECONDS);
+        scheduleHold();
         log.info("HLS client disconnected, playback stopped");
     }
 
@@ -535,7 +558,7 @@ public class GstPlayer implements Playback {
         }
     }
 
-    /** Live Music/mirror: no multi-second pre-roll (resend/buffer experiments stay off). */
+    /** Live Music/mirror: no multi-second pre-roll. */
     private static void configureLiveAudioAppSrc(AppSrc src) {
         src.set("is-live", true);
         src.set("format", Format.TIME);

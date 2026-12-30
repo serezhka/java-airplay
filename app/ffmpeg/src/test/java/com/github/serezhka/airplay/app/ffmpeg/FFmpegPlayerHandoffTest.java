@@ -107,4 +107,23 @@ class FFmpegPlayerHandoffTest {
             System.clearProperty("airplay.ffmpeg.hls.headless");
         }
     }
+
+    @Test
+    void briefMirrorDisconnectDuringHoldDoesNotCommitLeftoverNals() throws Exception {
+        System.setProperty("airplay.ffmpeg.hls.headless", "true");
+        FFmpegPlayer player = new FFmpegPlayer();
+        try {
+            player.onPlaylist("http://127.0.0.1:9/missing.m3u8");
+            player.onPlaylistRemoved();
+            player.onVideoFormat(new VideoStreamInfo("brief-mirror"));
+            player.onVideo(new byte[] {0, 0, 0, 1, 9});
+            player.onVideoSrcDisconnect();
+            Thread.sleep(3_400);
+            assertFalse(player.isVideoProcessAlive(), "a closed brief mirror must not start ffplay from leftover NALs");
+            assertFalse(player.isHlsActive(), "hold must still clear when nothing follows");
+        } finally {
+            player.onPresentationEnded();
+            System.clearProperty("airplay.ffmpeg.hls.headless");
+        }
+    }
 }

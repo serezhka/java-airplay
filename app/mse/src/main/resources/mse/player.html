@@ -25,9 +25,9 @@
       object-fit: contain;
       background: #000;
       display: none;
-      z-index: 1;
+      z-index: 3;
     }
-    #hold.show { display: block; }
+    #hold.show { display: block; object-fit: contain; }
     /* Shown from cast start until the first decoded frame — pairing/SETUP stays non-blocking. */
     #loader {
       position: absolute; inset: 0;
@@ -88,6 +88,7 @@
   let hlsEpoch = 0;
   let videoErrorHooked = false;
   let awaitingFirstFrame = false;
+  let awaitingSeekPicture = false;
   let mirrorFrames = 0;
   let loaderFallbackTimer = null;
 
@@ -116,6 +117,10 @@
       clearTimeout(loaderFallbackTimer);
       loaderFallbackTimer = null;
     }
+    if (hold.classList.contains('show')) {
+      loader.classList.add('hidden');
+      return;
+    }
     loader.classList.remove('hidden');
   }
 
@@ -128,10 +133,16 @@
     loader.classList.add('hidden');
   }
 
+  function pictureReady() {
+    return video.videoWidth > 0 && video.readyState >= 2;
+  }
+
   function noteFirstFrame() {
-    if (video.videoWidth > 0) clearHold();
-    if (!awaitingFirstFrame) return;
+    if (pictureReady()) clearHold();
+    if (!awaitingFirstFrame && !awaitingSeekPicture) return;
     if (mode !== 'mirror' && mode !== 'hls') return;
+    if (!pictureReady()) return;
+    awaitingSeekPicture = false;
     hideLoader();
     emit({ event: 'presented', mode: mode });
   }
@@ -160,7 +171,8 @@
       loaderFallbackTimer = null;
       if (!awaitingFirstFrame || (mode !== 'mirror' && mode !== 'hls')) return;
       log('loader fallback hide videoWidth=' + video.videoWidth + ' readyState=' + video.readyState);
-      hideLoader();
+      if (pictureReady()) noteFirstFrame();
+      else hideLoader();
     }, 1200);
   }
 
@@ -527,10 +539,10 @@
 
   video.addEventListener('playing', noteFirstFrame);
   video.addEventListener('loadeddata', noteFirstFrame);
-  video.addEventListener('loadedmetadata', noteFirstFrame);
+  video.addEventListener('seeked', noteFirstFrame);
   video.addEventListener('resize', noteFirstFrame);
   video.addEventListener('timeupdate', function () {
-    if (video.readyState >= 2 || video.videoWidth > 0) noteFirstFrame();
+    if (pictureReady()) noteFirstFrame();
   });
 
   function reportPlayback() {
@@ -735,6 +747,9 @@
         }
         hideLoader();
       }
+    } else if (cmd === 'clearHold') {
+      clearHold();
+      if (mode === 'idle') video.classList.add('idle');
     } else if (cmd === 'stopAll') stopAll();
     else if (cmd === 'pause') {
       try { video.pause(); } catch (e) {}
@@ -749,6 +764,7 @@
           try { hls.startLoad(msg.seconds); } catch (e) {}
         }
         video.currentTime = msg.seconds;
+        awaitingSeekPicture = true;
         // Java sends resume after seek; do not auto-play here (would fight real pause).
       } catch (e) {
         emit({ event: 'error', message: 'seek: ' + e });

@@ -1,5 +1,6 @@
 package com.github.serezhka.airplay.app.mse;
 
+import com.github.serezhka.airplay.app.common.handoff.PictureHandoff;
 import com.github.serezhka.airplay.protocol.media.AudioStreamInfo;
 import com.github.serezhka.airplay.protocol.media.EndListDuration;
 import com.github.serezhka.airplay.protocol.media.VideoStreamInfo;
@@ -13,8 +14,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Browser MSE player: Chromium + hls.js (HTTP-Live) + jmuxer (mirror H.264).
@@ -69,6 +73,15 @@ public class MsePlayer implements Playback, AutoCloseable {
     private final int fps;
     private final boolean browserAvailable;
     private final ExecutorService browserExecutor;
+    private final ScheduledExecutorService handoffExec = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "mse-handoff");
+        t.setDaemon(true);
+        return t;
+    });
+    private final PictureHandoff handoff = new PictureHandoff();
+    private final AtomicLong holdGen = new AtomicLong();
+    private ScheduledFuture<?> hlsHoldTask;
+    private ScheduledFuture<?> mirrorGraceTask;
     private final AtomicBoolean watchingPageReady = new AtomicBoolean();
     private volatile boolean browserFailed;
     private volatile Observer observer = Observer.NONE;
@@ -117,7 +130,8 @@ public class MsePlayer implements Playback, AutoCloseable {
      * {@link MseMediaServer} buffers NALs and resyncs {@code startMirror} when /control connects.
      */
     private void ensureBrowserAsync() {
-        ensureBrowserAsync(browserHeadless);
+        boolean picture = media.isMirrorActive() || media.isHlsActive() || handoff.isHolding();
+        ensureBrowserAsync(!picture && browserHeadless);
     }
 
     private void ensureBrowserAsync(boolean headless) {
@@ -227,14 +241,44 @@ public class MsePlayer implements Playback, AutoCloseable {
     public void onVideoFormat(VideoStreamInfo videoStreamInfo) {
         // Kick Chromium off-thread; {@link #awaitPresentationReady} gates the video port.
         ensureBrowserAsync(false);
-        // The page already holds the last HLS frame. Start mirror now so VIDEO SETUP
-        // is not gated; the hold canvas stays until the first mirror frame.
+        cancel(hlsHoldTask);
+        hlsHoldTask = null;
+        holdGen.incrementAndGet();
+        if (handoff.onMirrorFormat() == PictureHandoff.Action.DEFER_MIRROR) {
+            // Keep the held HLS frame. Buffer NALs until the grace commits a real mirror.
+            media.deferMirror(fps);
+            scheduleMirrorGrace();
+            log.info("MSE mirror deferred for {} (browserReady={} controlClients={})",
+                    videoStreamInfo.getStreamConnectionId(),
+                    isBrowserReady(),
+                    media.hasControlClient());
+            return;
+        }
+        cancelHandoffTasks();
         media.stopHls();
         media.startMirror(fps);
         log.info("MSE mirror started for {} (browserReady={} controlClients={})",
                 videoStreamInfo.getStreamConnectionId(),
                 isBrowserReady(),
                 media.hasControlClient());
+    }
+
+    private void scheduleMirrorGrace() {
+        cancel(mirrorGraceTask);
+        long gen = holdGen.get();
+        mirrorGraceTask = handoffExec.schedule(() -> mirrorGraceElapsed(gen),
+                PictureHandoff.MIRROR_GRACE_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void mirrorGraceElapsed(long gen) {
+        if (holdGen.get() != gen) {
+            return;
+        }
+        if (handoff.onMirrorGraceElapsed() == PictureHandoff.Action.COMMIT_MIRROR) {
+            media.stopHls();
+            media.startMirror(fps);
+            log.info("MSE deferred mirror committed");
+        }
     }
 
     /**
@@ -251,7 +295,7 @@ public class MsePlayer implements Playback, AutoCloseable {
         boolean ready = media.awaitReady(timeout, unit);
         long usedNanos = System.nanoTime() - startNanos;
         long leftNanos = unit.toNanos(timeout) - usedNanos;
-        if (ready && leftNanos > 0 && !media.hasMirrorClient()) {
+        if (ready && leftNanos > 0 && !media.hasMirrorClient() && !media.isMirrorDeferred()) {
             long mirrorWaitMs = Math.min(TimeUnit.NANOSECONDS.toMillis(leftNanos), 3_000L);
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(mirrorWaitMs);
             while (System.nanoTime() < deadline && !media.hasMirrorClient()) {
@@ -275,8 +319,15 @@ public class MsePlayer implements Playback, AutoCloseable {
 
     @Override
     public void onVideoSrcDisconnect() {
+        cancel(mirrorGraceTask);
+        mirrorGraceTask = null;
+        media.cancelDeferredMirror();
         // Stream end or mirror→HLS handoff — keep Chromium for the next mode.
         media.stopMirror();
+        handoff.onMirrorDisconnected();
+        if (handoff.isHolding()) {
+            scheduleHold();
+        }
         log.info("MSE mirror stopped");
     }
 
@@ -289,7 +340,7 @@ public class MsePlayer implements Playback, AutoCloseable {
             return;
         }
         // Mirror / HLS already have a picture window. Music alone must not open one.
-        boolean audioOnly = !media.isMirrorActive() && !media.isHlsActive();
+        boolean audioOnly = !media.isMirrorActive() && !media.isHlsActive() && !handoff.isHolding();
         ensureBrowserAsync(audioOnly);
         applyAudioConfigure(audioStreamInfo, audioCompressionType, false);
     }
@@ -410,6 +461,9 @@ public class MsePlayer implements Playback, AutoCloseable {
         ensureBrowserAsync(false);
         audioConfigured = false;
         audioCompressionType = null;
+        cancelHandoffTasks();
+        handoff.onPlaylist();
+        media.cancelDeferredMirror();
         media.stopMirror();
         media.startHls(playlistUri);
         log.info("MSE HLS start {}", playlistUri);
@@ -420,24 +474,62 @@ public class MsePlayer implements Playback, AutoCloseable {
         // /stop / playlistRemove — remirror may follow on the same AirPlay session.
         // stopHls captures the last frame on the page before the video element is cleared.
         media.stopHls();
+        if (handoff.onPlaylistRemoved() == PictureHandoff.Action.HOLD_HLS) {
+            scheduleHold();
+        }
         log.info("MSE HLS removed");
     }
 
     @Override
     public void onHlsClientDisconnected() {
         // Same hold as playlistRemove: the page keeps the last frame until mirror covers it.
-        onPlaylistRemoved();
-        log.info("MSE HLS client disconnected, playback stopped");
+        media.stopHls();
+        handoff.onPlaylistRemoved();
+        scheduleHold();
+        log.info("MSE HLS client disconnected, last frame held");
+    }
+
+    private void scheduleHold() {
+        cancel(hlsHoldTask);
+        long gen = holdGen.incrementAndGet();
+        hlsHoldTask = handoffExec.schedule(() -> holdElapsed(gen), PictureHandoff.HOLD_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void holdElapsed(long gen) {
+        if (holdGen.get() != gen) {
+            return;
+        }
+        if (handoff.onHoldElapsed() != PictureHandoff.Action.CLEAR) {
+            return;
+        }
+        media.clearHold();
+    }
+
+    private void cancelHandoffTasks() {
+        holdGen.incrementAndGet();
+        cancel(hlsHoldTask);
+        cancel(mirrorGraceTask);
+        hlsHoldTask = null;
+        mirrorGraceTask = null;
+    }
+
+    private static void cancel(ScheduledFuture<?> task) {
+        if (task != null) {
+            task.cancel(false);
+        }
     }
 
     @Override
     public void onPresentationEnded() {
+        cancelHandoffTasks();
+        handoff.reset();
         // Real client disconnect. Stop current A/V first; abort the Chromium kill only if a
         // concurrent onVideoFormat/onPlaylist already re-armed the page (mirror↔HLS race).
         browserExecutor.execute(() -> {
             try {
                 media.stopMirror();
                 media.stopHls();
+                media.clearHold();
                 media.clearArtwork();
                 if (media.isMirrorActive() || media.isHlsActive()) {
                     log.info("MSE presentation end aborted — new session already active");
@@ -558,6 +650,8 @@ public class MsePlayer implements Playback, AutoCloseable {
     @Override
     public void close() {
         audioConfigured = false;
+        cancelHandoffTasks();
+        handoffExec.shutdownNow();
         browserExecutor.shutdownNow();
         try {
             chromium.close();

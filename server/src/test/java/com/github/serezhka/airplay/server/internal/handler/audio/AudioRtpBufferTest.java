@@ -106,6 +106,20 @@ class AudioRtpBufferTest {
     }
 
     @Test
+    void flushWithRtpTimeKeepsDrainingPastAHole() {
+        AudioRtpBuffer buf = new AudioRtpBuffer();
+        buf.offer(packet(20, 2000), 0L);
+        buf.offer(packet(22, 3000), 0L);
+        buf.flush(AudioRtpInfo.of(null, 1500L));
+        assertEquals(20, buf.pollReady().orElseThrow().getSequenceNumber());
+        assertTrue(buf.pollReady().isEmpty(), "the hole stays MISSING until give-up, it must not stall as EMPTY");
+        assertEquals(1, buf.skipExpiredMissing(AudioRtpBuffer.GIVE_UP_NS));
+        assertEquals(22, buf.pollReady().orElseThrow().getSequenceNumber());
+        buf.offer(packet(23, 3352), 1L);
+        assertEquals(23, buf.pollReady().orElseThrow().getSequenceNumber());
+    }
+
+    @Test
     void flushWithRtpTimeDropsEarlierPacketsAndPendingRejectsLate() {
         AudioRtpBuffer buf = new AudioRtpBuffer();
         buf.offer(packet(10, 1000), 0L);

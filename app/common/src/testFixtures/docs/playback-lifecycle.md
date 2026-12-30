@@ -61,12 +61,12 @@ sequenceDiagram
 
     Note over User,App: Case I — HLS volume + mid-play stop → mirror
     Phone->>App: onPlaylist + volume while clock moves
-    Phone->>App: onPlaylistRemoved (idle info)
+    Phone->>App: onPlaylistRemoved (hold last frame, then idle)
     Phone->>App: Mirror again
 
     Note over User,App: Case J — Mirror tears active HLS
     Phone->>App: onPlaylist (playing)
-    Phone->>App: onVideoFormat (HLS must stop)
+    Phone->>App: onVideoFormat (HLS stops after the mirror grace)
 
     Note over User,App: Case K — Multi-segment VOD HLS
     Phone->>App: onPlaylist(segmented mediadata.m3u8)
@@ -81,6 +81,7 @@ sequenceDiagram
 | Mirror watch | ~4 s | `WATCH_FRAMES` whole NALs @ 33 ms, fixture looped |
 | AAC / ALAC / AAC-ELD | ~4 s | complete AUs from a ~5 s 440 Hz fixture |
 | Pause hold | ~2 s | `Thread.sleep` after `onPause` |
+| HLS hold | ~3 s | last frame stays up after `onPlaylistRemoved` |
 | HLS watch | up to ~25 s | wait until `position ≥ 3` |
 | Segmented HLS | ~4 s wall | multi-segment m3u8; clock must advance with wall time |
 

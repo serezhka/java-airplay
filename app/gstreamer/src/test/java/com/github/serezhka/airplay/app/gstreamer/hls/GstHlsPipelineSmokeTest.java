@@ -168,6 +168,7 @@ class GstHlsPipelineSmokeTest {
                             + " pipeline=" + hls.pipelinePositionSeconds());
             awaitPipelineBelow(hls, 2.0, 8_000);
             awaitPosition(hls, 0.3, 12_000);
+            awaitPosition(hls, 1.2, 8_000);
             // An explicit seek during the reset window must be published. Hiding it
             // makes the sender pull the new item back to 0.
             hls.seek(2.0);

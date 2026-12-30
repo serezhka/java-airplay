@@ -11,6 +11,7 @@ import static com.github.serezhka.airplay.app.common.handoff.PictureHandoff.Acti
 import static com.github.serezhka.airplay.app.common.handoff.PictureHandoff.Action.SHOW_MIRROR;
 import static com.github.serezhka.airplay.app.common.handoff.PictureHandoff.Action.STOP_NOW;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PictureHandoffTest {
 
@@ -66,5 +67,15 @@ class PictureHandoffTest {
     void playlistAfterShownMirrorHidesMirror() {
         assertEquals(SHOW_MIRROR, handoff.onMirrorFormat());
         assertEquals(HIDE_MIRROR, handoff.onPlaylist());
+    }
+
+    @Test
+    void briefMirrorDuringHoldLeavesTheHoldInPlace() {
+        handoff.onPlaylist();
+        assertEquals(HOLD_HLS, handoff.onPlaylistRemoved());
+        assertEquals(DEFER_MIRROR, handoff.onMirrorFormat());
+        assertEquals(IGNORE, handoff.onMirrorDisconnected());
+        assertTrue(handoff.isHolding());
+        assertEquals(CLEAR, handoff.onHoldElapsed());
     }
 }

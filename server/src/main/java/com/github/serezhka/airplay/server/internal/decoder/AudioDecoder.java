@@ -19,7 +19,6 @@ public class AudioDecoder extends MessageToMessageDecoder<ByteBuf> {
 
     /**
      * Parse one RTP audio datagram (12-byte header + encrypted AU).
-     * Also used for control-channel resend replies that embed the same RTP frame.
      */
     public static AudioPacket parseRtp(ByteBuf msg) {
         if (msg == null || msg.readableBytes() < 12) {
@@ -44,6 +43,10 @@ public class AudioDecoder extends MessageToMessageDecoder<ByteBuf> {
                 .available(true)
                 .encodedAudioSize(payloadLen)
                 .build();
+        if (payloadLen > audioPacket.getEncodedAudio().length) {
+            msg.skipBytes(payloadLen);
+            return null;
+        }
         audioPacket.encodedAudio(packet -> msg.readBytes(packet, 0, payloadLen));
         return audioPacket;
     }

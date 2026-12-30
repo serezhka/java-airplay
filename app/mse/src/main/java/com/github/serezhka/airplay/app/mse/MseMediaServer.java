@@ -108,6 +108,7 @@ final class MseMediaServer implements AutoCloseable {
     private volatile int port = -1;
     private volatile boolean hlsActive;
     private volatile boolean mirrorActive;
+    private volatile boolean mirrorDeferred;
     /** Last mirror fps / HLS URI so a late Chromium control socket can catch up. */
     private volatile int lastMirrorFps = 30;
     private volatile String lastHlsPlaylistUri;
@@ -189,7 +190,20 @@ final class MseMediaServer implements AutoCloseable {
         pageReady = new CountDownLatch(1);
     }
 
+    void deferMirror(int fps) {
+        mirrorDeferred = true;
+        lastMirrorFps = fps > 0 ? fps : 30;
+    }
+
+    void cancelDeferredMirror() {
+        mirrorDeferred = false;
+        if (!mirrorActive) {
+            clearPendingNals();
+        }
+    }
+
     void startMirror(int fps) {
+        mirrorDeferred = false;
         mirrorActive = true;
         lastMirrorFps = fps > 0 ? fps : 30;
         lastMirrorEpoch = mirrorEpoch.incrementAndGet();
@@ -205,6 +219,7 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     void stopMirror() {
+        mirrorDeferred = false;
         mirrorActive = false;
         lastCodecAnnexB = null;
         clearPendingNals();
@@ -402,6 +417,7 @@ final class MseMediaServer implements AutoCloseable {
         activeHlsEpoch = epoch;
         hlsActive = true;
         mirrorActive = false;
+        mirrorDeferred = false;
         lastHlsPlaylistUri = playlistUri;
         hlsPaused = false;
         hlsEnded = false;
@@ -433,7 +449,12 @@ final class MseMediaServer implements AutoCloseable {
         sendControl("{\"cmd\":\"stopHls\",\"epoch\":" + epoch + "}");
     }
 
+    void clearHold() {
+        sendControl("{\"cmd\":\"clearHold\"}");
+    }
+
     void stopAll() {
+        mirrorDeferred = false;
         mirrorActive = false;
         clearHlsClock(true);
         clearPendingNals();
@@ -475,7 +496,7 @@ final class MseMediaServer implements AutoCloseable {
             // Match GST: scrub leaves the transport playing (leading rate=0 is not a pause).
             hlsPaused = false;
             hlsEnded = false;
-            clock.seek(seconds);
+            clock.seekUntilPicture(seconds);
             double dur = hlsDurationSeconds();
             lastPlayback.set(new PlaybackSnapshot(dur, seconds, 1, "hls"));
             log.debug("MSE HLS seek to {}s", seconds);
@@ -520,7 +541,11 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     boolean isMirrorActive() {
-        return mirrorActive;
+        return mirrorActive || mirrorDeferred;
+    }
+
+    boolean isMirrorDeferred() {
+        return mirrorDeferred;
     }
 
     private void clearHlsClock(boolean resetSnapshot) {
@@ -555,7 +580,7 @@ final class MseMediaServer implements AutoCloseable {
             lastCodecAnnexB = nal.clone();
         }
         if (mirrorClients.isEmpty()) {
-            if (mirrorActive) {
+            if (mirrorActive || mirrorDeferred) {
                 bufferPendingNal(nal);
             }
             return;

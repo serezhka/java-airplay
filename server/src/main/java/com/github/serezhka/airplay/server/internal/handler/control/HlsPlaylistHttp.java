@@ -293,8 +293,8 @@ final class HlsPlaylistHttp {
     }
 
     /**
-     * Local CDN hop for GST/FFmpeg: fetch googlevideo (etc.) via Java HttpClient so
-     * native IPv6-first HTTP stacks never open the CDN socket themselves.
+     * Local CDN hop: fetch the upstream segment on an IPv4-first socket so the
+     * first fragment is not stuck behind a slow AAAA lookup.
      */
     private void handleCdnProxy(ChannelHandlerContext ctx, FullHttpRequest request, QueryStringDecoder decoder) {
         List<String> sessions = decoder.parameters().get("session");

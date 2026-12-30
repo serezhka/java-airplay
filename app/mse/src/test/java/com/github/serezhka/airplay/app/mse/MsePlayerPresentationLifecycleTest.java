@@ -47,7 +47,22 @@ class MsePlayerPresentationLifecycleTest {
             // Remirror on the same AirPlay session. The page keeps the last frame
             // until the first mirror picture.
             player.onVideoFormat(new VideoStreamInfo("lifecycle-remirror"));
+            assertTrue(player.isMirrorActive(), "deferred remirror still counts as armed");
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void briefMirrorDuringHoldDoesNotStartMirrorImmediately() throws Exception {
+        try (MsePlayer player = new MsePlayer(30)) {
+            player.onPlaylist("http://127.0.0.1/playlist/master.m3u8?session=t");
+            player.onPlaylistRemoved();
+            player.onVideoFormat(new VideoStreamInfo("brief-mirror"));
             assertTrue(player.isMirrorActive());
+            player.onVideoSrcDisconnect();
+            player.onPlaylist("http://127.0.0.1/playlist/next.m3u8?session=t");
+            assertTrue(player.isHlsActive(), "the next item must replace the held frame");
+            assertFalse(player.isMirrorActive());
         }
     }
 

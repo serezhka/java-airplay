@@ -11,13 +11,12 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 
 @Slf4j
-@RequiredArgsConstructor
 @ChannelHandler.Sharable
 public class VideoHandler extends ChannelInboundHandlerAdapter {
 
@@ -26,11 +25,25 @@ public class VideoHandler extends ChannelInboundHandlerAdapter {
     /** Epoch captured when this socket was accepted. A newer mirror SETUP bumps the current epoch. */
     private final int epoch;
     private final IntSupplier currentEpoch;
+    private final BooleanSupplier accepting;
+
+    public VideoHandler(FairPlaySession airPlay, Playback dataConsumer, int epoch, IntSupplier currentEpoch) {
+        this(airPlay, dataConsumer, epoch, currentEpoch, () -> true);
+    }
+
+    public VideoHandler(FairPlaySession airPlay, Playback dataConsumer, int epoch, IntSupplier currentEpoch,
+                        BooleanSupplier accepting) {
+        this.airPlay = airPlay;
+        this.dataConsumer = dataConsumer;
+        this.epoch = epoch;
+        this.currentEpoch = currentEpoch;
+        this.accepting = accepting == null ? () -> true : accepting;
+    }
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         int current = currentEpoch == null ? epoch : currentEpoch.getAsInt();
-        if (current == epoch) {
+        if (accepting.getAsBoolean() && current == epoch) {
             log.info("Mirror video socket closed — hiding picture");
             try {
                 dataConsumer.onVideoSrcDisconnect();
@@ -56,6 +69,10 @@ public class VideoHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         VideoPacket packet = (VideoPacket) msg;
+        int current = currentEpoch == null ? epoch : currentEpoch.getAsInt();
+        if (!accepting.getAsBoolean() || current != epoch) {
+            return;
+        }
         try {
             if (packet.getPayloadType() == MirrorPacketLayout.PAYLOAD_VIDEO) {
                 // Type 0 only: type 1 codec config is not AES-CTR-encrypted on the wire;

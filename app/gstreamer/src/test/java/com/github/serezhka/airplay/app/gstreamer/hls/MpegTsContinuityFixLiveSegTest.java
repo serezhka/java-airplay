@@ -22,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Uses captured YouTube HLS fragments when present at {@code /tmp/seg000.ts}+{@code seg001.ts}
- * (lab self-test). Skips otherwise.
+ * when those files are present. Skips otherwise.
  */
 class MpegTsContinuityFixLiveSegTest {
 

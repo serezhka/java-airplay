@@ -568,24 +568,11 @@ public final class GstHlsPipeline {
         if (!presented.get() && !ended) {
             return heldStartPositionSeconds();
         }
-        // For a few seconds after a URI change, never publish the previous item's minute.
-        if (System.nanoTime() < acceptResetAfterNanos) {
+        // After a URI change, hide the previous item's minute. A new-item clock that
+        // has already passed 1s must still be published — pinning 0 desyncs the sender.
+        if (System.nanoTime() < acceptResetAfterNanos || positionResetPending) {
             scrubClock.clear();
-            double gst = querySeconds(false);
-            if (gst > 0.05 && gst < 1.0) {
-                return gst;
-            }
-            return 0;
-        }
-        if (positionResetPending) {
-            // Same rule after the timed window: one low sample must not clear the
-            // guard. A later read of the old minute would stick in the scrub floor.
-            scrubClock.clear();
-            double gst = querySeconds(false);
-            if (gst > 0.05 && gst < 1.0) {
-                return gst;
-            }
-            return 0;
+            return resetWindowPositionSeconds();
         }
         if (ended) {
             double dur = durationSeconds();
@@ -595,6 +582,21 @@ public final class GstHlsPipeline {
         double pos = scrubClock.report(rawPositionSeconds(), wallClockSeconds());
         checkPositionAtEnd(pos);
         return ended ? durationSeconds() : pos;
+    }
+
+    /**
+     * During retarget, accept a playbin sample that tracks the new item's wall time.
+     * A leftover minute from the previous item sits far ahead of that wall time.
+     */
+    private double resetWindowPositionSeconds() {
+        double gst = querySeconds(false);
+        double wall = startedAtNanos == 0
+                ? 0
+                : Math.max(0, (System.nanoTime() - startedAtNanos) / 1_000_000_000.0);
+        if (gst > 0.05 && gst <= wall + 1.5) {
+            return gst;
+        }
+        return 0;
     }
 
     /** Seek target, or the start offset already accepted, until the first picture. */

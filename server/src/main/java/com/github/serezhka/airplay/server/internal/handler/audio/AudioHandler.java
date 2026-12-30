@@ -8,6 +8,10 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 @Slf4j
@@ -18,11 +22,18 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
         void decrypt(byte[] audio, int length) throws Exception;
     }
 
+    private static final ScheduledExecutorService GIVE_UP = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "audio-rtp-give-up");
+        t.setDaemon(true);
+        return t;
+    });
+
     private final FrameDecryptor decryptor;
     private final Playback playback;
     private final LongSupplier clock;
     private final AudioRtpBuffer buffer = new AudioRtpBuffer();
     private volatile AudioStreamInfo.CompressionType compressionType;
+    private ScheduledFuture<?> giveUpTask;
 
     public AudioHandler(FairPlaySession airPlay, Playback playback) {
         this(airPlay::decryptAudio, playback, System::nanoTime);
@@ -43,6 +54,7 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
     }
 
     public synchronized void reset() {
+        cancelGiveUp();
         buffer.reset();
     }
 
@@ -51,6 +63,7 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
      */
     public synchronized void flush(AudioRtpInfo info) {
         buffer.flush(info != null ? info : AudioRtpInfo.empty());
+        drain(clock.getAsLong());
     }
 
     @Override
@@ -79,6 +92,7 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
             }
             int skipped = buffer.skipExpiredMissing(nowNs);
             if (skipped <= 0) {
+                scheduleGiveUp(nowNs);
                 return;
             }
             log.debug("Audio RTP gave up on {} missing packet(s)", skipped);
@@ -87,6 +101,27 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
             } catch (Exception e) {
                 log.debug("onAudioGap: {}", e.toString());
             }
+        }
+    }
+
+    private void scheduleGiveUp(long nowNs) {
+        if (!buffer.headMissing()) {
+            cancelGiveUp();
+            return;
+        }
+        long waitNs = Math.max(1_000_000L, AudioRtpBuffer.GIVE_UP_NS - buffer.missingHeadAgeNs(nowNs));
+        cancelGiveUp();
+        giveUpTask = GIVE_UP.schedule(() -> {
+            synchronized (AudioHandler.this) {
+                drain(clock.getAsLong());
+            }
+        }, waitNs, TimeUnit.NANOSECONDS);
+    }
+
+    private void cancelGiveUp() {
+        if (giveUpTask != null) {
+            giveUpTask.cancel(false);
+            giveUpTask = null;
         }
     }
 
@@ -135,6 +170,8 @@ public class AudioHandler extends ChannelInboundHandlerAdapter {
         if (limit < 16 || (limit & 15) != 0) {
             return limit;
         }
+        // AES-CBC pads with zeros to a 16-byte block. A payload that already ends in
+        // a non-zero byte keeps that byte; trailing zeros are treated as padding.
         int end = limit;
         int min = Math.max(1, limit - 15);
         while (end > min && audio[end - 1] == 0) {

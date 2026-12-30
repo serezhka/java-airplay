@@ -43,6 +43,9 @@ final class HlsCdnFetch {
                 return response;
             }
             uri = uri.resolve(location);
+            if (!HlsCdnProxy.isAllowedUpstream(uri.toString())) {
+                throw new IOException("redirect to disallowed upstream " + uri);
+            }
             if (response.status() == 303) {
                 rangeHeader = Optional.empty();
             }
@@ -91,18 +94,27 @@ final class HlsCdnFetch {
 
     private static Socket open(String scheme, String host, int port, InetAddress address) throws IOException {
         Socket plain = new Socket();
-        plain.connect(new InetSocketAddress(address, port), CONNECT_TIMEOUT_MS);
-        if (!"https".equals(scheme)) {
-            return plain;
+        try {
+            plain.connect(new InetSocketAddress(address, port), CONNECT_TIMEOUT_MS);
+            if (!"https".equals(scheme)) {
+                return plain;
+            }
+            SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            SSLSocket ssl = (SSLSocket) factory.createSocket(plain, host, port, true);
+            SSLParameters parameters = ssl.getSSLParameters();
+            parameters.setEndpointIdentificationAlgorithm("HTTPS");
+            parameters.setServerNames(List.of(new SNIHostName(host)));
+            ssl.setSSLParameters(parameters);
+            ssl.startHandshake();
+            return ssl;
+        } catch (IOException e) {
+            try {
+                plain.close();
+            } catch (IOException ignored) {
+                // The connect or handshake already failed.
+            }
+            throw e;
         }
-        SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
-        SSLSocket ssl = (SSLSocket) factory.createSocket(plain, host, port, true);
-        SSLParameters parameters = ssl.getSSLParameters();
-        parameters.setEndpointIdentificationAlgorithm("HTTPS");
-        parameters.setServerNames(List.of(new SNIHostName(host)));
-        ssl.setSSLParameters(parameters);
-        ssl.startHandshake();
-        return ssl;
     }
 
     private static byte[] requestBytes(URI uri, String host, int port, String scheme, Optional<String> range) {

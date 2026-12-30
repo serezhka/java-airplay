@@ -9,14 +9,18 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.timeout.IdleStateHandler;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntSupplier;
 
 @Slf4j
@@ -24,12 +28,14 @@ import java.util.function.IntSupplier;
 public class VideoServer implements Runnable {
 
     /**
-     * No mirror bytes (video or the sender's heartbeat) for this long means the phone
-     * is gone. A static screen still sends heartbeats, so this does not trip on a still image.
+     * No mirror bytes (video or a type-2 keepalive) for this long means the sender
+     * is gone. A still picture can stay up while keepalives continue.
      */
     static final int CLIENT_READ_IDLE_SECONDS = 8;
 
     private final FairPlaySession airPlay;
+    private final ChannelGroup clients = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+    private final AtomicBoolean accepting = new AtomicBoolean();
 
     private Thread thread;
     private Playback airPlayConsumer;
@@ -44,6 +50,7 @@ public class VideoServer implements Runnable {
         this.clientEpoch = epoch;
         this.currentEpoch = currentEpoch == null ? () -> epoch : currentEpoch;
         this.airPlayConsumer = airPlayConsumer;
+        accepting.set(true);
         thread = new Thread(this);
         thread.start();
         synchronized (this) {
@@ -52,9 +59,11 @@ public class VideoServer implements Runnable {
     }
 
     public void stop() {
+        accepting.set(false);
+        clients.close().awaitUninterruptibly();
         Channel ch = serverChannel;
         if (ch != null) {
-            ch.close();
+            ch.close().awaitUninterruptibly();
             serverChannel = null;
         }
         if (thread != null) {
@@ -67,6 +76,10 @@ public class VideoServer implements Runnable {
     /** True while the accept thread is alive (mirror video path). */
     public boolean isRunning() {
         return thread != null && thread.isAlive();
+    }
+
+    boolean isAccepting() {
+        return accepting.get();
     }
 
     @Override
@@ -82,11 +95,13 @@ public class VideoServer implements Runnable {
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         public void initChannel(final SocketChannel ch) {
+                            clients.add(ch);
                             ch.pipeline().addLast("videoIdle",
                                     new IdleStateHandler(CLIENT_READ_IDLE_SECONDS, 0, 0, TimeUnit.SECONDS));
                             ch.pipeline().addLast("videoDecoder", new VideoDecoder());
                             ch.pipeline().addLast("videoHandler",
-                                    new VideoHandler(airPlay, airPlayConsumer, clientEpoch, currentEpoch));
+                                    new VideoHandler(airPlay, airPlayConsumer, clientEpoch, currentEpoch,
+                                            VideoServer.this::isAccepting));
                         }
                     })
                     .childOption(ChannelOption.TCP_NODELAY, true)
@@ -107,6 +122,8 @@ public class VideoServer implements Runnable {
             log.debug("AirPlay video server interrupted");
             Thread.currentThread().interrupt();
         } finally {
+            accepting.set(false);
+            clients.close();
             log.debug("AirPlay video server stopped");
             serverChannel = null;
             // Shared event loops stay alive for the process.

@@ -180,6 +180,13 @@ class MseMediaServerTest {
             MseMediaServer.PlaybackSnapshot afterSeek = server.playback();
             assertEquals(1.0, afterSeek.rate(), 0.001, "scrub leaves transport playing");
             assertEquals(12.5, afterSeek.position(), 0.05);
+            Thread.sleep(250);
+            assertEquals(12.5, server.playback().position(), 0.05,
+                    "seek must stay on the target until the replacement picture");
+            server.noteHlsPresented();
+            Thread.sleep(200);
+            assertTrue(server.playback().position() >= 12.6,
+                    "clock should run after the seek picture");
 
             server.pause();
             assertEquals(0.0, server.playback().rate(), 0.001);

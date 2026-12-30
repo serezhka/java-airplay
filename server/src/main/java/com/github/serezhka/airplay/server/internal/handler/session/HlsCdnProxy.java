@@ -12,9 +12,8 @@ import java.util.concurrent.Executors;
  * Rewrites absolute CDN segment URIs in HLS media playlists onto a local HTTP
  * fetch path, and downloads upstream without a dual-stack DNS stall.
  * <p>
- * Native GST/FFmpeg HTTP stacks often prefer IPv6 and hit RST on some CDN edges.
- * The fetch resolves IPv4 first and connects to that address, matching the MSE
- * {@code /hls?u=} path.
+ * The fetch resolves IPv4 first and connects to that address, matching the
+ * {@code /hls?u=} path used by the browser player.
  */
 public final class HlsCdnProxy {
 

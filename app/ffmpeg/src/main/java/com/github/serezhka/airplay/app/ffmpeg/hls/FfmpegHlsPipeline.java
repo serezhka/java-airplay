@@ -440,11 +440,15 @@ public final class FfmpegHlsPipeline {
                         }
                         continue;
                     }
-                    destroyLoose(held);
-                    if (heldFrame == held) {
-                        heldFrame = null;
+                    if (shown || !process.isAlive()) {
+                        destroyLoose(held);
+                        if (heldFrame == held) {
+                            heldFrame = null;
+                        }
+                        log.debug("HLS previous frame dropped (replacement picture={})", shown);
+                    } else {
+                        log.debug("HLS replacement still opening; keeping the held frame");
                     }
-                    log.debug("HLS previous frame dropped (replacement picture={})", shown);
                 } else if (Boolean.parseBoolean(System.getProperty("airplay.ffmpeg.hls.headless", "false"))) {
                     // Brief wait for a real status-line latch before the headless fallback.
                     long deadline = System.nanoTime() + 2_000_000_000L;
@@ -475,6 +479,13 @@ public final class FfmpegHlsPipeline {
                         markEndedAndRefresh("ENDLIST", myEpoch);
                         destroyFfplay();
                         return;
+                    }
+                    Process held = heldFrame;
+                    if (held != null && held != process && clock.isPresented()) {
+                        destroyLoose(held);
+                        if (heldFrame == held) {
+                            heldFrame = null;
+                        }
                     }
                     sleepQuiet(50);
                 }

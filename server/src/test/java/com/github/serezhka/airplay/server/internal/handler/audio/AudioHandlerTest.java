@@ -182,6 +182,24 @@ class AudioHandlerTest {
     }
 
     @Test
+    void giveUpTimerDrainsAHoleWithoutAnotherPacket() throws Exception {
+        List<Integer> emitted = new ArrayList<>();
+        AtomicLong clock = new AtomicLong(0L);
+        AudioHandler handler = handler(recording(emitted), clock);
+
+        handler.offer(packet(100));
+        handler.offer(packet(102));
+        assertEquals(List.of(100), emitted);
+
+        clock.set(AudioRtpBuffer.GIVE_UP_NS);
+        long deadline = System.nanoTime() + 500_000_000L;
+        while (System.nanoTime() < deadline && !emitted.contains(102)) {
+            Thread.sleep(10);
+        }
+        assertEquals(List.of(100, 102), emitted);
+    }
+
+    @Test
     void aacEldDropsAesZeroPadding() {
         assertEquals(20, AudioHandler.auLength(padded(20, 32), 32, AudioStreamInfo.CompressionType.AAC_ELD));
         assertEquals(32, AudioHandler.auLength(padded(32, 32), 32, AudioStreamInfo.CompressionType.ALAC));
