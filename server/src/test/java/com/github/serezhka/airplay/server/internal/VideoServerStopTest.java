@@ -7,11 +7,15 @@ import com.github.serezhka.airplay.server.internal.handler.session.Session;
 import com.github.serezhka.airplay.server.internal.handler.session.SessionManager;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 class VideoServerStopTest {
 
@@ -27,9 +31,22 @@ class VideoServerStopTest {
                 assertTrue(client.isConnected());
                 session.getVideoServer().stop();
                 client.setSoTimeout(2_000);
-                assertEquals(-1, client.getInputStream().read(),
-                        "accepted mirror TCP must close with the server");
+                assertClosedByServer(client);
             }
+        }
+    }
+
+    /** FIN returns -1; Linux often answers a server close with RST instead. */
+    private static void assertClosedByServer(Socket client) throws IOException {
+        try {
+            assertEquals(-1, client.getInputStream().read(),
+                    "accepted mirror TCP must close with the server");
+        } catch (SocketTimeoutException e) {
+            fail("accepted mirror TCP stayed open after VideoServer.stop()");
+        } catch (SocketException e) {
+            String message = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
+            assertTrue(message.contains("reset") || message.contains("closed"),
+                    "closed socket should EOF or reset, got: " + e);
         }
     }
 
