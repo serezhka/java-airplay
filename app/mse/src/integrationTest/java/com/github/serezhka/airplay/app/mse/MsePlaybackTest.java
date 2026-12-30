@@ -238,6 +238,110 @@ class MsePlaybackTest {
 
     @Test
     @Timeout(180)
+    void hlsClientCloseThenRemirror() throws Exception {
+        runHls("airplay-mse-hls-remirror-", (probe, dir) ->
+                PlaybackLifecycleHarness.hlsClientCloseThenRemirror(probe, dir));
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsPlaylistRemoveThenRemirror() throws Exception {
+        runHls("airplay-mse-hls-stop-remirror-", (probe, dir) ->
+                PlaybackLifecycleHarness.hlsPlaylistRemoveThenRemirror(probe, dir));
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsItemChangeIgnoresBriefMirror() throws Exception {
+        runHls("airplay-mse-hls-item-", (probe, dir) ->
+                PlaybackLifecycleHarness.hlsItemChangeIgnoresBriefMirror(probe, dir));
+    }
+
+    @Test
+    @Timeout(180)
+    void rapidHlsItemSwitch() throws Exception {
+        runHls("airplay-mse-hls-rapid-", (probe, dir) ->
+                PlaybackLifecycleHarness.rapidHlsItemSwitch(probe, dir));
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsCloseWithoutRemirrorClearsHold() throws Exception {
+        runHls("airplay-mse-hls-clear-", (probe, dir) ->
+                PlaybackLifecycleHarness.hlsCloseWithoutRemirrorClearsHold(probe, dir));
+    }
+
+    @Test
+    @Timeout(240)
+    void youtubeCycleTwice() throws Exception {
+        runHls("airplay-mse-hls-cycle-", (probe, dir) ->
+                PlaybackLifecycleHarness.youtubeCycleTwice(probe, dir));
+    }
+
+    @Test
+    @Timeout(180)
+    void mirrorThenMusicThenMirror() throws Exception {
+        assumeBrowser();
+        MsePlayer player = new MsePlayer(30);
+        try {
+            PlaybackLifecycleHarness.mirrorThenMusicThenMirror(probe(player));
+        } finally {
+            player.close();
+        }
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsThenMusicThenMirror() throws Exception {
+        runHls("airplay-mse-hls-music-", (probe, dir) ->
+                PlaybackLifecycleHarness.hlsThenMusicThenMirror(probe, dir));
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsPauseSeekThenRemirror() throws Exception {
+        runHls("airplay-mse-hls-seek-remirror-", (probe, dir) ->
+                PlaybackLifecycleHarness.hlsPauseSeekThenRemirror(probe, dir));
+    }
+
+    @Test
+    @Timeout(30)
+    void nextPlaylistCancelsTheHold() throws Exception {
+        assumeBrowser();
+        MsePlayer player = new MsePlayer(30);
+        try {
+            PlaybackLifecycleHarness.nextPlaylistCancelsTheHold(probe(player));
+        } finally {
+            player.close();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void briefMirrorDisconnectDuringHoldKeepsTheHoldTimer() throws Exception {
+        assumeBrowser();
+        MsePlayer player = new MsePlayer(30);
+        try {
+            PlaybackLifecycleHarness.briefMirrorDisconnectDuringHoldKeepsTheHoldTimer(probe(player));
+        } finally {
+            player.close();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void holdClearsWhenNothingFollows() throws Exception {
+        assumeBrowser();
+        MsePlayer player = new MsePlayer(30);
+        try {
+            PlaybackLifecycleHarness.holdClearsWhenNothingFollows(probe(player));
+        } finally {
+            player.close();
+        }
+    }
+
+    @Test
+    @Timeout(180)
     void hlsPauseResumeSeekThenBackToMirror() throws Exception {
         assumeBrowser();
         assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
@@ -345,8 +449,28 @@ class MsePlaybackTest {
             }
 
             @Override
+            public BooleanSupplier holding() {
+                return player::isHolding;
+            }
+
+            @Override
             public DoubleSupplier position() {
                 return () -> player.info().position();
+            }
+
+            @Override
+            public BooleanSupplier pictureReady() {
+                return player::isPicturePresented;
+            }
+
+            @Override
+            public BooleanSupplier mirrorDeferred() {
+                return player::isMirrorDeferred;
+            }
+
+            @Override
+            public void awaitReady() throws InterruptedException {
+                assertTrue(awaitBrowser(player), "Chromium page never connected");
             }
 
             @Override
@@ -354,5 +478,22 @@ class MsePlaybackTest {
                 return hls.playlistUri();
             }
         };
+    }
+
+    @FunctionalInterface
+    private interface HlsCase {
+        void run(PlaybackLifecycleHarness.Probe probe, Path hlsDir) throws Exception;
+    }
+
+    private static void runHls(String prefix, HlsCase test) throws Exception {
+        assumeBrowser();
+        assumeTrue(PlaybackFixture.ffmpegAvailable(), "ffmpeg needed to build HLS fixture");
+        Path hlsDir = Files.createTempDirectory(prefix);
+        MsePlayer player = new MsePlayer(30);
+        try {
+            test.run(probe(player), hlsDir);
+        } finally {
+            player.close();
+        }
     }
 }

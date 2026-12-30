@@ -68,6 +68,42 @@ sequenceDiagram
     Phone->>App: onPlaylist (playing)
     Phone->>App: onVideoFormat (HLS stops after the mirror grace)
 
+    Note over User,App: Case L — YouTube app closes, then remirror
+    Phone->>App: Mirror, then onPlaylist (playing)
+    Phone->>App: onHlsClientDisconnected (hold last frame)
+    Phone->>App: onVideoFormat + GOP during hold, then P-frames
+    App-->>User: Decoded mirror picture after the hold grace
+
+    Note over User,App: Case M — In-app YouTube close, then remirror
+    Phone->>App: onPlaylistRemoved / /stop
+    Phone->>App: onVideoFormat + GOP, then P-frames
+    App-->>User: Decoded mirror picture
+
+    Note over User,App: Case N — Ad → content item change
+    Phone->>App: playlistRemove, brief mirror flash, next playlist
+    App-->>User: Next HLS picture; brief mirror does not stick
+
+    Note over User,App: Case O — Rapid next/prev
+    Phone->>App: item A → remove → B → remove → C
+    App-->>User: Each item presents
+
+    Note over User,App: Case P — YouTube closes, no remirror
+    Phone->>App: onHlsClientDisconnected
+    App-->>User: Hold clears; no stuck last frame
+
+    Note over User,App: Case Q — Open/close YouTube twice
+    Phone->>App: HLS → remirror → HLS → remirror
+    App-->>User: Second remirror still paints
+
+    Note over User,App: Case R — Mirror → Music → mirror
+    Phone->>App: video disconnect, ALAC/AAC, then mirror again
+
+    Note over User,App: Case S — YouTube → Music → mirror
+    Phone->>App: playlistRemove, Music, then mirror
+
+    Note over User,App: Case T — Pause/seek, close, remirror
+    Phone->>App: onPause, onSeek, playlistRemove, remirror
+
     Note over User,App: Case K — Multi-segment VOD HLS
     Phone->>App: onPlaylist(segmented mediadata.m3u8)
     App-->>Phone: duration matches EXTINF sum
@@ -82,6 +118,7 @@ sequenceDiagram
 | AAC / ALAC / AAC-ELD | ~4 s | complete AUs from a ~5 s 440 Hz fixture |
 | Pause hold | ~2 s | `Thread.sleep` after `onPause` |
 | HLS hold | ~3 s | last frame stays up after `onPlaylistRemoved` |
+| Remirror after hold | ~3.5 s GOP + P-frames | commit must decode; P-frames alone are not a picture |
 | HLS watch | up to ~25 s | wait until `position ≥ 3` |
 | Segmented HLS | ~4 s wall | multi-segment m3u8; clock must advance with wall time |
 

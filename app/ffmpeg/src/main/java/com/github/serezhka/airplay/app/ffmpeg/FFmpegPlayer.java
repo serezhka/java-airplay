@@ -328,9 +328,19 @@ public class FFmpegPlayer implements Playback {
         return hls.isActive();
     }
 
+    boolean isHolding() {
+        return handoff.isHolding();
+    }
+
     boolean isVideoProcessAlive() {
         synchronized (videoLock) {
             return h264Process != null && h264Process.isAlive();
+        }
+    }
+
+    boolean isMirrorDeferred() {
+        synchronized (videoLock) {
+            return deferredVideo != null;
         }
     }
 

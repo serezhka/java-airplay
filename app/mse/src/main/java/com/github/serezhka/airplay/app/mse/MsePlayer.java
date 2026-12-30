@@ -602,8 +602,20 @@ public class MsePlayer implements Playback, AutoCloseable {
         return media.isMirrorActive();
     }
 
+    boolean isMirrorDeferred() {
+        return media.isMirrorDeferred();
+    }
+
+    boolean isPicturePresented() {
+        return media.isPicturePresented();
+    }
+
     boolean isHlsActive() {
         return media.isHlsActive();
+    }
+
+    boolean isHolding() {
+        return handoff.isHolding();
     }
 
     boolean isBrowserHeadless() {

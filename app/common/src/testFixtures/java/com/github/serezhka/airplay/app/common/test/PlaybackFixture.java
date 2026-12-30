@@ -134,6 +134,37 @@ public final class PlaybackFixture {
         }
     }
 
+    /** Feed full access units (SPS/IDR included) for a wall-clock window. */
+    public static void playVideoForMillis(Playback player, long millis) throws InterruptedException {
+        List<byte[]> units = annexBAccessUnits();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0, millis));
+        int i = 0;
+        while (System.nanoTime() < deadline) {
+            player.onVideo(units.get(i++ % units.size()));
+            Thread.sleep(FRAME_DELAY_MILLIS);
+        }
+    }
+
+    /**
+     * After a remirror commit the phone keeps sending P-frames. A player that
+     * dropped the deferred GOP never paints from these units alone.
+     */
+    public static void playVideoDeltasOnly(Playback player, int frameCount) throws InterruptedException {
+        List<byte[]> deltas = new ArrayList<>();
+        for (byte[] unit : annexBAccessUnits()) {
+            if (!accessUnitHasRandomAccess(unit)) {
+                deltas.add(unit);
+            }
+        }
+        if (deltas.isEmpty()) {
+            throw new AssertionError("H264 fixture has no P-frame access units");
+        }
+        for (int i = 0; i < frameCount; i++) {
+            player.onVideo(deltas.get(i % deltas.size()));
+            Thread.sleep(FRAME_DELAY_MILLIS);
+        }
+    }
+
     /**
      * Group Annex-B NALs into access units. Parameter sets stay with the next slice,
      * so a player sees a decodable frame rather than a lone NAL.
@@ -159,17 +190,37 @@ public final class PlaybackFixture {
     }
 
     private static boolean isVclNal(byte[] nal) {
-        int i = 0;
-        if (nal.length >= 4 && nal[0] == 0 && nal[1] == 0 && nal[2] == 0 && nal[3] == 1) {
-            i = 4;
-        } else if (nal.length >= 3 && nal[0] == 0 && nal[1] == 0 && nal[2] == 1) {
-            i = 3;
-        }
-        if (i >= nal.length) {
+        int type = nalType(nal);
+        return type >= 1 && type <= 5;
+    }
+
+    /** True when the access unit carries SPS, PPS, or IDR — a decoder can start here. */
+    public static boolean accessUnitHasRandomAccess(byte[] au) {
+        if (au == null || au.length < 4) {
             return false;
         }
-        int type = nal[i] & 0x1f;
-        return type >= 1 && type <= 5;
+        int i = 0;
+        while (i + 3 < au.length) {
+            int sc = annexBStartCodeLength(au, i);
+            if (sc == 0) {
+                i++;
+                continue;
+            }
+            int type = (i + sc < au.length) ? au[i + sc] & 0x1f : -1;
+            if (type == 5 || type == 7 || type == 8) {
+                return true;
+            }
+            i += sc;
+        }
+        return false;
+    }
+
+    static int nalType(byte[] nal) {
+        int i = annexBStartCodeLength(nal, 0);
+        if (i == 0 || i >= nal.length) {
+            return -1;
+        }
+        return nal[i] & 0x1f;
     }
 
     /** Push complete AAC-LC ADTS frames (~23 ms), looping only if the fixture is shorter than the watch. */

@@ -76,6 +76,10 @@ final class MseMediaServer implements AutoCloseable {
      * permanent black/Starting window in testing). Keep about half a second at 30fps.
      */
     private static final int MAX_PENDING_NAL_FRAMES = 16;
+    /** Deferred remirror waits out the HLS hold; keep about a GOP so commit still has SPS/IDR. */
+    private static final int MAX_DEFERRED_NAL_FRAMES = 180;
+    /** Phone 1080p GOPs exceed the cold-start 512 KiB cap during the 3 s hold. */
+    private static final int MAX_DEFERRED_NAL_BYTES = 4 * 1024 * 1024;
     /** ~0.5s of stereo ALAC/AAC AUs while /audio WS is still connecting after late control. */
     private static final int MAX_PENDING_AUDIO_AUS = 64;
     private static final int MAX_PENDING_AUDIO_BYTES = 256 * 1024;
@@ -134,6 +138,8 @@ final class MseMediaServer implements AutoCloseable {
 
     private volatile Runnable onEnded = () -> {};
     private volatile Runnable onPresented = () -> {};
+    /** Last {@code presented} from the page; reset when a new picture mode starts. */
+    private volatile boolean picturePresented;
 
     void start(Path assetDir) throws InterruptedException, IOException {
         loadAssets(assetDir);
@@ -203,14 +209,20 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     void startMirror(int fps) {
+        // Deferred remirror already buffered SPS/IDR while the HLS hold stayed up.
+        // Clearing that GOP here leaves jmuxer with only later P-frames and a frozen hold.
+        boolean keepDeferredGop = mirrorDeferred;
         mirrorDeferred = false;
         mirrorActive = true;
         lastMirrorFps = fps > 0 ? fps : 30;
         lastMirrorEpoch = mirrorEpoch.incrementAndGet();
         lastHlsPlaylistUri = null;
-        lastCodecAnnexB = null;
+        picturePresented = false;
+        if (!keepDeferredGop) {
+            lastCodecAnnexB = null;
+            clearPendingNals();
+        }
         clearHlsClock(false);
-        clearPendingNals();
         if (!hasControlClient()) {
             log.warn("MSE startMirror with no control client — Chromium page not connected");
         }
@@ -221,6 +233,7 @@ final class MseMediaServer implements AutoCloseable {
     void stopMirror() {
         mirrorDeferred = false;
         mirrorActive = false;
+        picturePresented = false;
         lastCodecAnnexB = null;
         clearPendingNals();
         closeMirrorClients();
@@ -419,6 +432,7 @@ final class MseMediaServer implements AutoCloseable {
         mirrorActive = false;
         mirrorDeferred = false;
         lastHlsPlaylistUri = playlistUri;
+        picturePresented = false;
         hlsPaused = false;
         hlsEnded = false;
         mediaDurationHint = 0;
@@ -456,6 +470,7 @@ final class MseMediaServer implements AutoCloseable {
     void stopAll() {
         mirrorDeferred = false;
         mirrorActive = false;
+        picturePresented = false;
         clearHlsClock(true);
         clearPendingNals();
         clearArtwork();
@@ -548,6 +563,16 @@ final class MseMediaServer implements AutoCloseable {
         return mirrorDeferred;
     }
 
+    boolean isPicturePresented() {
+        return picturePresented;
+    }
+
+    int pendingNalCount() {
+        synchronized (pendingNalsLock) {
+            return pendingNals.size();
+        }
+    }
+
     private void clearHlsClock(boolean resetSnapshot) {
         hlsActive = false;
         hlsPaused = false;
@@ -597,8 +622,13 @@ final class MseMediaServer implements AutoCloseable {
                 pendingNals.clear();
                 pendingNalBytes = 0;
             }
-            while ((pendingNalBytes + copy.length > MAX_PENDING_NAL_BYTES
-                    || pendingNals.size() >= MAX_PENDING_NAL_FRAMES) && !pendingNals.isEmpty()) {
+            // Until /mirror connects, keep the deferred GOP. Dropping to the cold-start
+            // cap of 16 after commit leaves jmuxer with P-frames and a frozen hold.
+            boolean keepBacklog = mirrorDeferred || (mirrorActive && mirrorClients.isEmpty());
+            int frameCap = keepBacklog ? MAX_DEFERRED_NAL_FRAMES : MAX_PENDING_NAL_FRAMES;
+            int byteCap = keepBacklog ? MAX_DEFERRED_NAL_BYTES : MAX_PENDING_NAL_BYTES;
+            while ((pendingNalBytes + copy.length > byteCap
+                    || pendingNals.size() >= frameCap) && !pendingNals.isEmpty()) {
                 byte[] dropped = pendingNals.removeFirst();
                 pendingNalBytes -= dropped.length;
             }
@@ -1077,6 +1107,7 @@ final class MseMediaServer implements AutoCloseable {
             return;
         }
         if (payload.contains("\"event\":\"presented\"")) {
+            picturePresented = true;
             clock.notePresented();
             onPresented.run();
             return;

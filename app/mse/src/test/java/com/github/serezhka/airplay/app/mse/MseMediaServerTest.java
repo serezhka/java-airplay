@@ -105,6 +105,83 @@ class MseMediaServerTest {
     }
 
     @Test
+    void deferredMirrorCommitKeepsBufferedSpsAndFrames() throws Exception {
+        Path dir = Files.createTempDirectory("mse-defer-gop-");
+        extractAssets(dir);
+        try (MseMediaServer server = new MseMediaServer()) {
+            server.start(dir);
+            server.deferMirror(30);
+            byte[] sps = new byte[]{0x00, 0x00, 0x00, 0x01, 0x67, 0x42};
+            byte[] idr = new byte[]{0x00, 0x00, 0x00, 0x01, 0x65, 0x11};
+            server.sendNal(sps);
+            server.sendNal(idr);
+            for (int i = 0; i < 24; i++) {
+                server.sendNal(new byte[]{0x00, 0x00, 0x00, 0x01, 0x41, (byte) i});
+            }
+            assertTrue(server.pendingNalCount() > 16,
+                    "deferred remirror must keep more than the cold-start GOP cap");
+
+            server.startMirror(30);
+            assertTrue(server.pendingNalCount() > 0, "commit must not drop the deferred GOP");
+
+            HttpClient client = HttpClient.newHttpClient();
+            java.util.List<byte[]> received = new java.util.concurrent.CopyOnWriteArrayList<>();
+            CompletableFuture<Void> gotSps = new CompletableFuture<>();
+            WebSocket socket = client.newWebSocketBuilder()
+                    .connectTimeout(Duration.ofSeconds(5))
+                    .buildAsync(URI.create(server.mirrorWsUrl()), new WebSocket.Listener() {
+                        @Override
+                        public void onOpen(WebSocket webSocket) {
+                            webSocket.request(1);
+                        }
+
+                        @Override
+                        public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
+                            byte[] bytes = new byte[data.remaining()];
+                            data.get(bytes);
+                            received.add(bytes);
+                            if (bytes.length >= 5 && bytes[4] == 0x67) {
+                                gotSps.complete(null);
+                            }
+                            webSocket.request(1);
+                            return null;
+                        }
+                    })
+                    .get(5, TimeUnit.SECONDS);
+
+            gotSps.get(5, TimeUnit.SECONDS);
+            long deadline = System.nanoTime() + 5_000_000_000L;
+            while (received.size() < 2 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertTrue(received.size() >= 2, "commit flush must deliver SPS and following frames");
+            socket.sendClose(WebSocket.NORMAL_CLOSURE, "done").get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void commitKeepsDeferredBacklogUntilMirrorSocketConnects() throws Exception {
+        Path dir = Files.createTempDirectory("mse-commit-backlog-");
+        extractAssets(dir);
+        try (MseMediaServer server = new MseMediaServer()) {
+            server.start(dir);
+            server.deferMirror(30);
+            server.sendNal(new byte[]{0x00, 0x00, 0x00, 0x01, 0x67, 0x42});
+            server.sendNal(new byte[]{0x00, 0x00, 0x00, 0x01, 0x65, 0x11});
+            for (int i = 0; i < 20; i++) {
+                server.sendNal(new byte[]{0x00, 0x00, 0x00, 0x01, 0x41, (byte) i});
+            }
+            server.startMirror(30);
+            // Page has not opened /mirror yet. Cold-start cap of 16 would drop SPS/IDR.
+            for (int i = 0; i < 20; i++) {
+                server.sendNal(new byte[]{0x00, 0x00, 0x00, 0x01, 0x41, (byte) (20 + i)});
+            }
+            assertTrue(server.pendingNalCount() > 16,
+                    "post-commit backlog must keep the deferred GOP until /mirror connects");
+        }
+    }
+
+    @Test
     void fileUpstreamAllowedOnlyWhenOptIn() {
         String prev = System.getProperty("airplay.mse.allow-file-hls");
         try {

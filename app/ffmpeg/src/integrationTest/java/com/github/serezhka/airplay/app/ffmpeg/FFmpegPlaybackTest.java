@@ -152,6 +152,86 @@ class FFmpegPlaybackTest {
 
     @Test
     @Timeout(180)
+    void hlsClientCloseThenRemirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-remirror-");
+        PlaybackLifecycleHarness.hlsClientCloseThenRemirror(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsPlaylistRemoveThenRemirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-stop-remirror-");
+        PlaybackLifecycleHarness.hlsPlaylistRemoveThenRemirror(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsItemChangeIgnoresBriefMirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-item-");
+        PlaybackLifecycleHarness.hlsItemChangeIgnoresBriefMirror(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void rapidHlsItemSwitch() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-rapid-");
+        PlaybackLifecycleHarness.rapidHlsItemSwitch(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsCloseWithoutRemirrorClearsHold() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-clear-");
+        PlaybackLifecycleHarness.hlsCloseWithoutRemirrorClearsHold(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(240)
+    void youtubeCycleTwice() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-cycle-");
+        PlaybackLifecycleHarness.youtubeCycleTwice(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void mirrorThenMusicThenMirror() throws Exception {
+        PlaybackLifecycleHarness.mirrorThenMusicThenMirror(probe(new FFmpegPlayer()));
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsThenMusicThenMirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-music-");
+        PlaybackLifecycleHarness.hlsThenMusicThenMirror(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsPauseSeekThenRemirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-seek-remirror-");
+        PlaybackLifecycleHarness.hlsPauseSeekThenRemirror(probe(new FFmpegPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(30)
+    void nextPlaylistCancelsTheHold() throws Exception {
+        PlaybackLifecycleHarness.nextPlaylistCancelsTheHold(probe(new FFmpegPlayer()));
+    }
+
+    @Test
+    @Timeout(30)
+    void briefMirrorDisconnectDuringHoldKeepsTheHoldTimer() throws Exception {
+        PlaybackLifecycleHarness.briefMirrorDisconnectDuringHoldKeepsTheHoldTimer(probe(new FFmpegPlayer()));
+    }
+
+    @Test
+    @Timeout(30)
+    void holdClearsWhenNothingFollows() throws Exception {
+        PlaybackLifecycleHarness.holdClearsWhenNothingFollows(probe(new FFmpegPlayer()));
+    }
+
+    @Test
+    @Timeout(180)
     void segmentedHlsClockTracksWall() throws Exception {
         Path hlsDir = Files.createTempDirectory("airplay-ffmpeg-hls-seg-");
         PlaybackLifecycleHarness.segmentedHlsClockTracksWall(probe(new FFmpegPlayer()), hlsDir);
@@ -244,6 +324,16 @@ class FFmpegPlaybackTest {
             @Override
             public BooleanSupplier hlsActive() {
                 return player::isHlsActive;
+            }
+
+            @Override
+            public BooleanSupplier holding() {
+                return player::isHolding;
+            }
+
+            @Override
+            public BooleanSupplier mirrorDeferred() {
+                return player::isMirrorDeferred;
             }
 
             @Override

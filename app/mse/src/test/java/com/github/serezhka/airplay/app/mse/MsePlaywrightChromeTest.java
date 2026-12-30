@@ -102,6 +102,136 @@ class MsePlaywrightChromeTest {
 
     @Test
     @Timeout(value = 180, unit = TimeUnit.SECONDS)
+    void chromeRemirrorAfterHlsHoldDecodesTheDeferredGop() throws Exception {
+        Path dir = Files.createTempDirectory("mse-pw-remirror-");
+        for (String name : ASSETS) {
+            try (InputStream in = MsePlaywrightChromeTest.class.getResourceAsStream("/mse/" + name)) {
+                if (in == null) {
+                    throw new IllegalStateException("Missing classpath /mse/" + name);
+                }
+                Files.write(dir.resolve(name), in.readAllBytes());
+            }
+        }
+
+        try (MseMediaServer server = new MseMediaServer();
+             Playwright playwright = Playwright.create()) {
+            server.start(dir);
+            Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions()
+                    .setHeadless(true)
+                    .setArgs(List.of("--autoplay-policy=no-user-gesture-required")));
+            Page page = browser.newPage();
+            page.navigate(server.pageUrl());
+            page.waitForFunction("() => window.__mse && typeof window.__mse.mode === 'function'");
+            assertTrue(server.awaitReady(20, TimeUnit.SECONDS), "page ready via /control");
+
+            server.startHls("http://127.0.0.1:" + server.port() + "/playlist/master.m3u8");
+            page.waitForFunction("() => window.__mse.mode() === 'hls'", null,
+                    new Page.WaitForFunctionOptions().setTimeout(10_000));
+            server.stopHls();
+
+            // Phone remirrors after YouTube closes. AUs arrive during the hold, before jmuxer starts.
+            server.deferMirror(30);
+            feedAccessUnits(server, false);
+            server.startMirror(30);
+            page.waitForFunction("() => window.__mse.mode() === 'mirror'", null,
+                    new Page.WaitForFunctionOptions().setTimeout(10_000));
+            // After commit the sender keeps going with P-frames. A wiped GOP leaves videoWidth=0.
+            feedAccessUnits(server, true);
+            page.waitForFunction("() => document.getElementById('player').videoWidth > 0", null,
+                    new Page.WaitForFunctionOptions().setTimeout(10_000));
+            assertTrue(((Number) page.evaluate("() => document.getElementById('player').videoWidth")).intValue() > 0,
+                    "remirror after HLS hold must decode the deferred GOP");
+            page.waitForFunction("() => window.__mse.holdVisible() === false", null,
+                    new Page.WaitForFunctionOptions().setTimeout(5_000));
+            browser.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 180, unit = TimeUnit.SECONDS)
+    void chromeItemChangeReplacesHoldWithNextHls() throws Exception {
+        Path dir = Files.createTempDirectory("mse-pw-item-");
+        for (String name : ASSETS) {
+            try (InputStream in = MsePlaywrightChromeTest.class.getResourceAsStream("/mse/" + name)) {
+                if (in == null) {
+                    throw new IllegalStateException("Missing classpath /mse/" + name);
+                }
+                Files.write(dir.resolve(name), in.readAllBytes());
+            }
+        }
+
+        try (MseMediaServer server = new MseMediaServer();
+             Playwright playwright = Playwright.create()) {
+            server.start(dir);
+            Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions()
+                    .setHeadless(true)
+                    .setArgs(List.of("--autoplay-policy=no-user-gesture-required")));
+            Page page = browser.newPage();
+            page.navigate(server.pageUrl());
+            page.waitForFunction("() => window.__mse && typeof window.__mse.mode === 'function'");
+            assertTrue(server.awaitReady(20, TimeUnit.SECONDS), "page ready via /control");
+
+            server.startHls("http://127.0.0.1:" + server.port() + "/playlist/ad.m3u8");
+            page.waitForFunction("() => window.__mse.mode() === 'hls'", null,
+                    new Page.WaitForFunctionOptions().setTimeout(10_000));
+            server.stopHls();
+
+            server.deferMirror(30);
+            feedAccessUnits(server, false);
+            server.cancelDeferredMirror();
+            server.startHls("http://127.0.0.1:" + server.port() + "/playlist/main.m3u8");
+            page.waitForFunction("() => window.__mse.mode() === 'hls'", null,
+                    new Page.WaitForFunctionOptions().setTimeout(10_000));
+            assertEquals("hls", page.evaluate("() => window.__mse.mode()"));
+            browser.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 180, unit = TimeUnit.SECONDS)
+    void chromeSecondRemirrorAfterHlsStillDecodes() throws Exception {
+        Path dir = Files.createTempDirectory("mse-pw-cycle-");
+        for (String name : ASSETS) {
+            try (InputStream in = MsePlaywrightChromeTest.class.getResourceAsStream("/mse/" + name)) {
+                if (in == null) {
+                    throw new IllegalStateException("Missing classpath /mse/" + name);
+                }
+                Files.write(dir.resolve(name), in.readAllBytes());
+            }
+        }
+
+        try (MseMediaServer server = new MseMediaServer();
+             Playwright playwright = Playwright.create()) {
+            server.start(dir);
+            Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions()
+                    .setHeadless(true)
+                    .setArgs(List.of("--autoplay-policy=no-user-gesture-required")));
+            Page page = browser.newPage();
+            page.navigate(server.pageUrl());
+            page.waitForFunction("() => window.__mse && typeof window.__mse.mode === 'function'");
+            assertTrue(server.awaitReady(20, TimeUnit.SECONDS), "page ready via /control");
+
+            for (int i = 0; i < 2; i++) {
+                server.startHls("http://127.0.0.1:" + server.port() + "/playlist/item-" + i + ".m3u8");
+                page.waitForFunction("() => window.__mse.mode() === 'hls'", null,
+                        new Page.WaitForFunctionOptions().setTimeout(10_000));
+                server.stopHls();
+                server.deferMirror(30);
+                feedAccessUnits(server, false);
+                server.startMirror(30);
+                page.waitForFunction("() => window.__mse.mode() === 'mirror'", null,
+                        new Page.WaitForFunctionOptions().setTimeout(10_000));
+                feedAccessUnits(server, true);
+                page.waitForFunction("() => document.getElementById('player').videoWidth > 0", null,
+                        new Page.WaitForFunctionOptions().setTimeout(10_000));
+                server.stopMirror();
+            }
+            browser.close();
+        }
+    }
+
+    @Test
+    @Timeout(value = 180, unit = TimeUnit.SECONDS)
     void chromeDecodesAlacWithVendoredJs() throws Exception {
         Path dir = Files.createTempDirectory("mse-pw-alac-");
         for (String name : ASSETS) {
@@ -152,6 +282,16 @@ class MsePlaywrightChromeTest {
         byte[] out = new byte[len];
         System.arraycopy(src, off, out, 0, len);
         return out;
+    }
+
+    /** Production SETUP delivers access units, not lone NALs. */
+    private static void feedAccessUnits(MseMediaServer server, boolean deltasOnly) {
+        for (byte[] unit : PlaybackFixture.annexBAccessUnits()) {
+            if (deltasOnly && PlaybackFixture.accessUnitHasRandomAccess(unit)) {
+                continue;
+            }
+            server.sendNal(unit);
+        }
     }
 
     private static byte[] hex(String s) {

@@ -183,6 +183,7 @@ public class GstPlayer implements Playback {
         configureLiveAudioAppSrc(aacLcSrc);
 
         Element sink = h264Pipeline.getElementByName("sink");
+        watchMirrorFrames(sink);
         if (forceAppsink) {
             window = null;
             mirrorView = null;
@@ -202,7 +203,6 @@ public class GstPlayer implements Playback {
                 }
                 GstFullscreenWindow.raiseHold();
             };
-            watchMirrorFrames(sink);
             h264Pipeline.getBus().setSyncHandler(message -> {
                 if (!VideoOverlay.isPrepareWindowHandleMessage(message)) {
                     return BusSyncReply.PASS;
@@ -592,12 +592,24 @@ public class GstPlayer implements Playback {
         }
     }
 
+    boolean isMirrorFrameReady() {
+        return mirrorFrameReady;
+    }
+
+    boolean isMirrorWaiting() {
+        return handoff.isMirrorWaiting();
+    }
+
     boolean isAudioPipelinePlaying() {
         return alacPipeline.isPlaying() || aacEldPipeline.isPlaying() || aacLcPipeline.isPlaying();
     }
 
     boolean isHlsActive() {
         return hls.isActive();
+    }
+
+    boolean isHolding() {
+        return handoff.isHolding();
     }
 
     boolean isFullscreenConfigured() {

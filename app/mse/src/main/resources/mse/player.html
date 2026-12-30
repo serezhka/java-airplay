@@ -172,7 +172,7 @@
       if (!awaitingFirstFrame || (mode !== 'mirror' && mode !== 'hls')) return;
       log('loader fallback hide videoWidth=' + video.videoWidth + ' readyState=' + video.readyState);
       if (pictureReady()) noteFirstFrame();
-      else hideLoader();
+      else if (!hold.classList.contains('show')) hideLoader();
     }, 1200);
   }
 

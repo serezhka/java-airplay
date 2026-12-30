@@ -60,7 +60,8 @@ jobs:
       - name: Integration test
         # Windows GST cold compile + suite can exceed 5m when the runner is slow.
         # MSE cold Chromium + Playwright deps can also take a few minutes.
-        timeout-minutes: 12
+        # Extra mirror↔HLS lifecycle cases add a few minutes on a loaded runner.
+        timeout-minutes: 18
         shell: bash
         run: |
           TASK=":app:${{ matrix.player }}:${{ matrix.player }}IntegrationTest"

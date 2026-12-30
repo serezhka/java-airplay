@@ -163,6 +163,68 @@ class GStreamerPlaybackTest {
 
     @Test
     @Timeout(180)
+    void hlsClientCloseThenRemirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-gst-hls-remirror-");
+        PlaybackLifecycleHarness.hlsClientCloseThenRemirror(probe(new GstPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsPlaylistRemoveThenRemirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-gst-hls-stop-remirror-");
+        PlaybackLifecycleHarness.hlsPlaylistRemoveThenRemirror(probe(new GstPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsItemChangeIgnoresBriefMirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-gst-hls-item-");
+        PlaybackLifecycleHarness.hlsItemChangeIgnoresBriefMirror(probe(new GstPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void rapidHlsItemSwitch() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-gst-hls-rapid-");
+        PlaybackLifecycleHarness.rapidHlsItemSwitch(probe(new GstPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsCloseWithoutRemirrorClearsHold() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-gst-hls-clear-");
+        PlaybackLifecycleHarness.hlsCloseWithoutRemirrorClearsHold(probe(new GstPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(240)
+    void youtubeCycleTwice() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-gst-hls-cycle-");
+        PlaybackLifecycleHarness.youtubeCycleTwice(probe(new GstPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void mirrorThenMusicThenMirror() throws Exception {
+        PlaybackLifecycleHarness.mirrorThenMusicThenMirror(probe(new GstPlayer()));
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsThenMusicThenMirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-gst-hls-music-");
+        PlaybackLifecycleHarness.hlsThenMusicThenMirror(probe(new GstPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
+    void hlsPauseSeekThenRemirror() throws Exception {
+        Path hlsDir = Files.createTempDirectory("airplay-gst-hls-seek-remirror-");
+        PlaybackLifecycleHarness.hlsPauseSeekThenRemirror(probe(new GstPlayer()), hlsDir);
+    }
+
+    @Test
+    @Timeout(180)
     void segmentedHlsClockTracksWall() throws Exception {
         Path hlsDir = Files.createTempDirectory("airplay-gst-hls-seg-");
         PlaybackLifecycleHarness.segmentedHlsClockTracksWall(probe(new GstPlayer()), hlsDir);
@@ -238,41 +300,21 @@ class GStreamerPlaybackTest {
     }
 
     @Test
-    @Timeout(20)
+    @Timeout(30)
     void briefMirrorDisconnectDuringHoldKeepsTheHoldTimer() throws Exception {
-        System.setProperty("airplay.gst.appsink", "true");
-        System.setProperty("airplay.gst.hls.headless", "true");
-        GstPlayer player = new GstPlayer();
-        try {
-            player.onPlaylist("http://127.0.0.1:9/missing.m3u8");
-            assertTrue(player.isHlsActive());
-            player.onPlaylistRemoved();
-            player.onVideoFormat(new VideoStreamInfo("brief-mirror"));
-            player.onVideoSrcDisconnect();
-            Thread.sleep(400);
-            assertTrue(player.isHlsActive(), "hold must survive a brief mirror disconnect");
-            PlaybackFixture.awaitTrue(() -> !player.isHlsActive(), 5_000,
-                    "hold must clear when nothing follows the brief mirror");
-        } finally {
-            player.onPresentationEnded();
-        }
+        PlaybackLifecycleHarness.briefMirrorDisconnectDuringHoldKeepsTheHoldTimer(probe(new GstPlayer()));
     }
 
     @Test
-    @Timeout(20)
+    @Timeout(30)
     void nextPlaylistCancelsTheHold() throws Exception {
-        System.setProperty("airplay.gst.appsink", "true");
-        System.setProperty("airplay.gst.hls.headless", "true");
-        GstPlayer player = new GstPlayer();
-        try {
-            player.onPlaylist("http://127.0.0.1:9/missing-a.m3u8");
-            player.onPlaylistRemoved();
-            player.onPlaylist("http://127.0.0.1:9/missing-b.m3u8");
-            Thread.sleep(3_400);
-            assertTrue(player.isHlsActive(), "the next item must replace the held window");
-        } finally {
-            player.onPresentationEnded();
-        }
+        PlaybackLifecycleHarness.nextPlaylistCancelsTheHold(probe(new GstPlayer()));
+    }
+
+    @Test
+    @Timeout(30)
+    void holdClearsWhenNothingFollows() throws Exception {
+        PlaybackLifecycleHarness.holdClearsWhenNothingFollows(probe(new GstPlayer()));
     }
 
     private static PlaybackLifecycleHarness.Probe probe(GstPlayer player) {
@@ -298,8 +340,23 @@ class GStreamerPlaybackTest {
             }
 
             @Override
+            public BooleanSupplier holding() {
+                return player::isHolding;
+            }
+
+            @Override
             public DoubleSupplier position() {
                 return () -> player.info().position();
+            }
+
+            @Override
+            public BooleanSupplier pictureReady() {
+                return player::isMirrorFrameReady;
+            }
+
+            @Override
+            public BooleanSupplier mirrorDeferred() {
+                return player::isMirrorWaiting;
             }
         };
     }
