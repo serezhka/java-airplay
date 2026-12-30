@@ -138,10 +138,10 @@
   }
 
   function noteFirstFrame() {
-    if (pictureReady()) clearHold();
     if (!awaitingFirstFrame && !awaitingSeekPicture) return;
     if (mode !== 'mirror' && mode !== 'hls') return;
     if (!pictureReady()) return;
+    clearHold();
     awaitingSeekPicture = false;
     hideLoader();
     emit({ event: 'presented', mode: mode });
