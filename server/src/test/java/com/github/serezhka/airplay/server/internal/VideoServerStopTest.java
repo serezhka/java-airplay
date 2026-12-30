@@ -17,15 +17,19 @@ class VideoServerStopTest {
 
     @Test
     void stopClosesAnAcceptedMirrorSocket() throws Exception {
-        Session session = new SessionManager().getSession("video-stop");
-        session.getVideoServer().start(noopPlayback(), 1, () -> 1);
-        int port = session.getVideoServer().getPort();
-        try (Socket client = new Socket()) {
-            client.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
-            assertTrue(client.isConnected());
-            session.getVideoServer().stop();
-            client.setSoTimeout(2_000);
-            assertEquals(-1, client.getInputStream().read(), "accepted mirror TCP must close with the server");
+        // Connect returns as soon as TCP is up; initChannel may still be racing stop().
+        for (int i = 0; i < 20; i++) {
+            Session session = new SessionManager().getSession("video-stop-" + i);
+            session.getVideoServer().start(noopPlayback(), 1, () -> 1);
+            int port = session.getVideoServer().getPort();
+            try (Socket client = new Socket()) {
+                client.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
+                assertTrue(client.isConnected());
+                session.getVideoServer().stop();
+                client.setSoTimeout(2_000);
+                assertEquals(-1, client.getInputStream().read(),
+                        "accepted mirror TCP must close with the server");
+            }
         }
     }
 

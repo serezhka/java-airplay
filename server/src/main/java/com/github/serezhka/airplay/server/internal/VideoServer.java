@@ -60,17 +60,26 @@ public class VideoServer implements Runnable {
 
     public void stop() {
         accepting.set(false);
-        clients.close().awaitUninterruptibly();
         Channel ch = serverChannel;
         if (ch != null) {
             ch.close().awaitUninterruptibly();
             serverChannel = null;
         }
+        closeAcceptedClients();
         if (thread != null) {
             thread.interrupt();
             thread = null;
             airPlayConsumer = null;
         }
+    }
+
+    /**
+     * A child can finish TCP accept before {@code initChannel} joins {@link #clients}.
+     * Close twice so a late add after the first sweep still drops the socket.
+     */
+    private void closeAcceptedClients() {
+        clients.close().awaitUninterruptibly();
+        clients.close().awaitUninterruptibly();
     }
 
     /** True while the accept thread is alive (mirror video path). */
@@ -95,7 +104,15 @@ public class VideoServer implements Runnable {
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         public void initChannel(final SocketChannel ch) {
+                            if (!accepting.get()) {
+                                ch.close();
+                                return;
+                            }
                             clients.add(ch);
+                            if (!accepting.get()) {
+                                ch.close();
+                                return;
+                            }
                             ch.pipeline().addLast("videoIdle",
                                     new IdleStateHandler(CLIENT_READ_IDLE_SECONDS, 0, 0, TimeUnit.SECONDS));
                             ch.pipeline().addLast("videoDecoder", new VideoDecoder());
@@ -123,7 +140,7 @@ public class VideoServer implements Runnable {
             Thread.currentThread().interrupt();
         } finally {
             accepting.set(false);
-            clients.close();
+            closeAcceptedClients();
             log.debug("AirPlay video server stopped");
             serverChannel = null;
             // Shared event loops stay alive for the process.
