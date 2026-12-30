@@ -327,10 +327,11 @@ public final class PlaybackLifecycleHarness {
             CountDownLatch presented = watchPresented(player);
             PlaybackFixture.HlsFixture next = PlaybackFixture.generateHlsPlaylist(hlsDir.resolve("main"), 8);
             player.onPlaylist(probe.playlistArg(next));
+            probe.awaitReady();
             player.onPlaylistContent(next.playlistUri(),
                     "#EXTM3U\n#EXTINF:8.0,\nsmoke.ts\n#EXT-X-ENDLIST\n");
-            PlaybackFixture.awaitTrue(probe.hlsActive(), 10_000, "next item never became active");
-            assertTrue(presented.await(20, TimeUnit.SECONDS), "next item never showed a picture");
+            PlaybackFixture.awaitTrue(probe.hlsActive(), 15_000, "next item never became active");
+            assertTrue(presented.await(45, TimeUnit.SECONDS), "next item never showed a picture");
             Thread.sleep(PictureHandoff.MIRROR_GRACE_MS + 400);
             assertTrue(probe.hlsActive().getAsBoolean(), "brief mirror stole the next item");
             assertFalse(probe.mirrorDeferred().getAsBoolean(),
@@ -639,10 +640,12 @@ public final class PlaybackLifecycleHarness {
         CountDownLatch presented = watchPresented(player);
         PlaybackFixture.HlsFixture hls = PlaybackFixture.generateHlsPlaylist(hlsDir, seconds);
         player.onPlaylist(probe.playlistArg(hls));
+        // MSE starts Chromium on the first playlist. Windows cold-start can miss a 20 s picture wait.
+        probe.awaitReady();
         player.onPlaylistContent(hls.playlistUri(),
                 "#EXTM3U\n#EXTINF:" + seconds + ".0,\nsmoke.ts\n#EXT-X-ENDLIST\n");
         PlaybackFixture.awaitTrue(probe.hlsActive(), 15_000, "HLS never became active");
-        assertTrue(presented.await(20, TimeUnit.SECONDS), "HLS never showed a picture");
+        assertTrue(presented.await(45, TimeUnit.SECONDS), "HLS never showed a picture");
     }
 
     /**
