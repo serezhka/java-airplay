@@ -31,10 +31,21 @@ class GStreamerPlaybackTest {
 
     @AfterAll
     static void releaseGst() {
+        // gst_deinit() can block on Linux after a long playback suite. Do not hold
+        // the Gradle worker past the suite timeout if native teardown stalls.
+        Thread deinit = new Thread(() -> {
+            try {
+                Gst.deinit();
+            } catch (Throwable ignored) {
+                // already torn down / never inited
+            }
+        }, "gst-deinit");
+        deinit.setDaemon(true);
+        deinit.start();
         try {
-            Gst.deinit();
-        } catch (Throwable ignored) {
-            // already torn down / never inited
+            deinit.join(5_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
