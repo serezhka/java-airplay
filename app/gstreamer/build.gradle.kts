@@ -9,8 +9,6 @@ dependencies {
     implementation(libs.bundles.gstreamer)
 
     testImplementation(libs.archunit.junit6)
-    testImplementation(platform(libs.junit.bom))
-    testImplementation(libs.junit.jupiter)
     "integrationTestImplementation"(testFixtures(projects.app.common))
 }
 

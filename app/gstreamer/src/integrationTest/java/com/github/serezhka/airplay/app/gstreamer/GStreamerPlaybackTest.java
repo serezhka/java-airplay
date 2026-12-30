@@ -237,6 +237,44 @@ class GStreamerPlaybackTest {
         }
     }
 
+    @Test
+    @Timeout(20)
+    void briefMirrorDisconnectDuringHoldKeepsTheHoldTimer() throws Exception {
+        System.setProperty("airplay.gst.appsink", "true");
+        System.setProperty("airplay.gst.hls.headless", "true");
+        GstPlayer player = new GstPlayer();
+        try {
+            player.onPlaylist("http://127.0.0.1:9/missing.m3u8");
+            assertTrue(player.isHlsActive());
+            player.onPlaylistRemoved();
+            player.onVideoFormat(new VideoStreamInfo("brief-mirror"));
+            player.onVideoSrcDisconnect();
+            Thread.sleep(400);
+            assertTrue(player.isHlsActive(), "hold must survive a brief mirror disconnect");
+            PlaybackFixture.awaitTrue(() -> !player.isHlsActive(), 5_000,
+                    "hold must clear when nothing follows the brief mirror");
+        } finally {
+            player.onPresentationEnded();
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void nextPlaylistCancelsTheHold() throws Exception {
+        System.setProperty("airplay.gst.appsink", "true");
+        System.setProperty("airplay.gst.hls.headless", "true");
+        GstPlayer player = new GstPlayer();
+        try {
+            player.onPlaylist("http://127.0.0.1:9/missing-a.m3u8");
+            player.onPlaylistRemoved();
+            player.onPlaylist("http://127.0.0.1:9/missing-b.m3u8");
+            Thread.sleep(3_400);
+            assertTrue(player.isHlsActive(), "the next item must replace the held window");
+        } finally {
+            player.onPresentationEnded();
+        }
+    }
+
     private static PlaybackLifecycleHarness.Probe probe(GstPlayer player) {
         return new PlaybackLifecycleHarness.Probe() {
             @Override
