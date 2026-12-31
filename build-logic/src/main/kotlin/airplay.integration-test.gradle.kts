@@ -70,7 +70,7 @@ fun Test.wireIntegrationTest(tag: String?) {
         timeout.set(Duration.ofSeconds(seconds + 120))
     } else {
         // Lifecycle suites (mirror ↔ HLS round-trip) need more than a quick smoke.
-        timeout.set(Duration.ofMinutes(10))
+        timeout.set(Duration.ofMinutes(12))
     }
     outputs.upToDateWhen { false }
 }

@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -21,6 +22,7 @@ final class ChromiumHost implements AutoCloseable {
     private final Path userData;
     private volatile Process process;
     private volatile String browserBin;
+    private volatile boolean headlessMode;
 
     ChromiumHost(String pageUrl) throws IOException {
         this.pageUrl = pageUrl;
@@ -43,22 +45,40 @@ final class ChromiumHost implements AutoCloseable {
      * Ensure a browser is running. Returns true if a new process was started.
      */
     synchronized boolean ensureAlive() throws IOException {
-        if (isAlive()) {
+        return ensureAlive(headless());
+    }
+
+    /**
+     * Start Chromium in the requested mode. Audio-only uses headless so no fullscreen
+     * window appears; mirror / HLS use a headed fullscreen window.
+     */
+    synchronized boolean ensureAlive(boolean headless) throws IOException {
+        boolean wantHeadless = headless || headless();
+        if (isAlive() && headlessMode == wantHeadless) {
             return false;
         }
         if (!browserAvailable()) {
             throw new IllegalStateException(
                     "No Chromium/Chrome found (needed for MSE). Install a browser or set -Dairplay.mse.browser=");
         }
-        log.info("MSE Chromium launching url={}", pageUrl);
+        if (isAlive()) {
+            log.info("MSE Chromium switching to {} mode", wantHeadless ? "headless" : "headed");
+        } else {
+            log.info("MSE Chromium launching url={} headless={}", pageUrl, wantHeadless);
+        }
         destroyQuietly();
+        headlessMode = wantHeadless;
         startProcess();
         return true;
     }
 
+    boolean isHeadless() {
+        return headlessMode;
+    }
+
     /** Kill and start fresh (e.g. process alive but control WebSocket gone). */
     synchronized void restart() throws IOException {
-        log.warn("MSE Chromium restart url={}", pageUrl);
+        log.warn("MSE Chromium restart url={} headless={}", pageUrl, headlessMode);
         destroyQuietly();
         startProcess();
     }
@@ -68,8 +88,9 @@ final class ChromiumHost implements AutoCloseable {
     }
 
     private void startProcess() throws IOException {
-        List<String> cmd = buildLaunchCommand(browserBin, userData, pageUrl, headless());
+        List<String> cmd = buildLaunchCommand(browserBin, userData, pageUrl, headlessMode || headless());
         ProcessBuilder pb = new ProcessBuilder(cmd);
+        applyBrowserEnv(pb);
         pb.redirectErrorStream(true);
         pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
         process = pb.start();
@@ -80,6 +101,25 @@ final class ChromiumHost implements AutoCloseable {
      * Chromium argv for the MSE player window. Headed builds always use
      * {@code --start-fullscreen} (same full-screen sink idea as GST/FFmpeg).
      */
+
+    static void applyBrowserEnv(ProcessBuilder pb) {
+        Map<String, String> env = pb.environment();
+        copyEnv(env, "DISPLAY");
+        copyEnv(env, "WAYLAND_DISPLAY");
+        copyEnv(env, "XAUTHORITY");
+        copyEnv(env, "XDG_RUNTIME_DIR");
+        copyEnv(env, "DBUS_SESSION_BUS_ADDRESS");
+        copyEnv(env, "PULSE_SERVER");
+        copyEnv(env, "PULSE_SINK");
+    }
+
+    private static void copyEnv(Map<String, String> env, String key) {
+        String value = System.getenv(key);
+        if (value != null && !value.isBlank()) {
+            env.put(key, value);
+        }
+    }
+
     static List<String> buildLaunchCommand(String browserBin, Path userData, String pageUrl, boolean headless) {
         List<String> cmd = new ArrayList<>();
         cmd.add(browserBin);
@@ -91,6 +131,7 @@ final class ChromiumHost implements AutoCloseable {
         cmd.add("--autoplay-policy=no-user-gesture-required");
         cmd.add("--disable-session-crashed-bubble");
         cmd.add("--check-for-update-interval=31536000");
+        cmd.add("--password-store=basic");
         if (headless) {
             cmd.add("--headless=new");
             cmd.add("--disable-gpu");

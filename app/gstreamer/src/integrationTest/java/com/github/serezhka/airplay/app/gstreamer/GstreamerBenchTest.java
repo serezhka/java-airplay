@@ -32,6 +32,7 @@ class GstreamerBenchTest {
         } finally {
             player.onVideoSrcDisconnect();
             player.onAudioSrcDisconnect();
+            player.onPresentationEnded();
         }
     }
 

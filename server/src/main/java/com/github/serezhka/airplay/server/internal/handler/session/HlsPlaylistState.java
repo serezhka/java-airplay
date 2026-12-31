@@ -1,5 +1,6 @@
 package com.github.serezhka.airplay.server.internal.handler.session;
 
+import com.github.serezhka.airplay.protocol.media.EndListDuration;
 import io.lindstrom.m3u8.model.MediaPlaylist;
 import io.lindstrom.m3u8.model.MediaSegment;
 import io.lindstrom.m3u8.parser.MediaPlaylistParser;
@@ -10,9 +11,11 @@ import lombok.Getter;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -45,6 +48,8 @@ public class HlsPlaylistState {
     private String lastMasterBody;
     /** Unfiltered FCUP master — AVC rewrite can hide ad→content changes. */
     private String lastRawMasterBody;
+    /** Media URIs the sender answered with empty/404 FCUP — skip on the next AVC pick. */
+    private final Set<String> failedMediaUris = new HashSet<>();
     private volatile boolean waitingForMasterChange;
     private volatile boolean postEosMediaRefreshing;
     private volatile boolean postEosMediaChanged;
@@ -55,6 +60,11 @@ public class HlsPlaylistState {
     /** True once any mediadata lacked {@code #EXT-X-ENDLIST} (sliding live / event window). */
     private volatile boolean livePlaylist;
     private Double pendingSeekSeconds;
+    /**
+     * Start offset from {@code /play}. Survives {@link #takePendingSeekSeconds()} so
+     * {@code /playback-info} can keep the sender on that mark until the first picture.
+     */
+    private double startPositionSeconds;
     /** Best-effort VOD duration from media playlist {@code #EXTINF} sums. */
     private volatile double mediaDurationSeconds;
     /** AirPlay playback rate: {@code 0} paused, {@code 1} playing. */
@@ -152,6 +162,13 @@ public class HlsPlaylistState {
 
     public void setPendingSeekSeconds(Double pendingSeekSeconds) {
         this.pendingSeekSeconds = pendingSeekSeconds;
+        if (pendingSeekSeconds != null && pendingSeekSeconds > 0) {
+            this.startPositionSeconds = pendingSeekSeconds;
+        }
+    }
+
+    public Double getPendingSeekSeconds() {
+        return pendingSeekSeconds;
     }
 
     public Double takePendingSeekSeconds() {
@@ -239,21 +256,10 @@ public class HlsPlaylistState {
                 return sum;
             }
         } catch (Exception ignored) {
-            // use #EXTINF line scan below
+            // fall through to line scan
         }
-        double sum = 0;
-        for (String line : mediaPlaylistBody.split("\n")) {
-            String trimmed = line.trim();
-            if (trimmed.startsWith("#EXTINF:")) {
-                String value = trimmed.substring("#EXTINF:".length()).split(",", 2)[0].trim();
-                try {
-                    sum += Double.parseDouble(value);
-                } catch (NumberFormatException ignored) {
-                    // skip
-                }
-            }
-        }
-        return sum;
+        // Same EXTINF scan as protocol (caller paths are ENDLIST VOD bodies).
+        return EndListDuration.sumSeconds(mediaPlaylistBody);
     }
 
     public void updateMasterPlaylist(String rewrittenMaster) {
@@ -279,6 +285,26 @@ public class HlsPlaylistState {
         }
         lastRawMasterBody = rawMaster;
         return true;
+    }
+
+    public String getLastRawMasterBody() {
+        return lastRawMasterBody;
+    }
+
+    public Set<String> failedMediaUris() {
+        return Set.copyOf(failedMediaUris);
+    }
+
+    /** @return true if this URI was not already marked failed */
+    public boolean noteFailedMediaUri(String remoteUri) {
+        if (remoteUri == null || remoteUri.isBlank()) {
+            return false;
+        }
+        return failedMediaUris.add(normalizeUri(remoteUri));
+    }
+
+    public boolean isFailedMediaUri(String remoteUri) {
+        return remoteUri != null && failedMediaUris.contains(normalizeUri(remoteUri));
     }
 
     /**
@@ -383,12 +409,13 @@ public class HlsPlaylistState {
             String normalized = normalizeUri(uri);
             if (HlsMediaUriClassifier.isLikelyVideo(normalized)) {
                 videoMediaUris.add(normalized);
-                pendingMediaUris.add(normalized);
             } else {
                 audioOrOther.add(normalized);
             }
         }
-        // Prefetch video before dozens of audio-language alternatives.
+        // Plain video URI first. A language-bound video path is not in the master and
+        // comes back empty (206); the listed itag is the one the sender fills.
+        pendingMediaUris.addAll(videoMediaUris);
         pendingMediaUris.addAll(audioOrOther);
         nextMediaUriIndex = 0;
     }
@@ -419,6 +446,20 @@ public class HlsPlaylistState {
 
     public boolean hasMoreMediaUris() {
         return nextMediaUriIndex < pendingMediaUris.size();
+    }
+
+    private int videoFallbackAttempts;
+
+    /**
+     * One lower rung after a video FCUP 404. A longer walk was answered with 404
+     * on every remaining mediadata URI in that session.
+     */
+    public boolean tryConsumeVideoFallback() {
+        if (videoFallbackAttempts >= 1) {
+            return false;
+        }
+        videoFallbackAttempts++;
+        return true;
     }
 
     /** Stop FCUP media prefetch (e.g. on EOS) so late responses don't starve master refresh. */

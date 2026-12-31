@@ -291,9 +291,18 @@ public class PropertyListUtil {
     }
 
     public static byte[] prepareEventRequest(String sessionId, String listUri, int requestId) {
+        return prepareEventRequest(sessionId, listUri, requestId, 1);
+    }
+
+    /**
+     * @param reverseSessionId same integer as the item's reverse {@code loading}/{@code playing}
+     *                         events. A hardcoded {@code 1} does not match later items.
+     */
+    public static byte[] prepareEventRequest(String sessionId, String listUri, int requestId,
+                                             int reverseSessionId) {
         NSDictionary headers = new NSDictionary();
         headers.put("X-Playback-Session-Id", sessionId);
-        headers.put("User-Agent", "AppleCoreMedia/1.0.0.11B554a (Apple TV; U; CPU OS 7_0_4 like Mac OS X; en_us");
+        headers.put("User-Agent", "AppleCoreMedia/1.0.0.11B554a (Apple TV; U; CPU OS 7_0_4 like Mac OS X; en_us)");
 
         NSDictionary request = new NSDictionary();
         request.put("FCUP_Response_ClientInfo", FCUP_CLIENT_INFO);
@@ -301,11 +310,11 @@ public class PropertyListUtil {
         request.put("FCUP_Response_Headers", headers);
         request.put("FCUP_Response_RequestID", requestId);
         request.put("FCUP_Response_URL", listUri);
-        request.put("sessionID", 1);
+        request.put("sessionID", reverseSessionId);
 
         NSDictionary wrapper = new NSDictionary();
         wrapper.put("request", request);
-        wrapper.put("sessionID", 1);
+        wrapper.put("sessionID", reverseSessionId);
         wrapper.put("type", "unhandledURLRequest");
 
         return wrapper.toXMLPropertyList().getBytes(StandardCharsets.UTF_8);

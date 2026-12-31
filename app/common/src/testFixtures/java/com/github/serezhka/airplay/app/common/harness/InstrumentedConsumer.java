@@ -66,6 +66,11 @@ public final class InstrumentedConsumer implements Playback {
     }
 
     @Override
+    public void onHlsClientDisconnected() {
+        delegate.onHlsClientDisconnected();
+    }
+
+    @Override
     public void onPause() {
         delegate.onPause();
     }

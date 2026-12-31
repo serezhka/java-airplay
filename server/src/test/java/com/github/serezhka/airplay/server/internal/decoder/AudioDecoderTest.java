@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 class AudioDecoderTest {
 
@@ -32,5 +33,12 @@ class AudioDecoderTest {
         assertEquals(54905, packet.getSequenceNumber());
         assertEquals(2357908754L, packet.getTimestamp());
         assertEquals(1920, packet.getEncodedAudioSize());
+    }
+
+    @Test
+    void oversizedPayloadIsDropped() {
+        byte[] datagram = new byte[12 + 2049];
+        datagram[1] = 96;
+        assertNull(AudioDecoder.parseRtp(Unpooled.wrappedBuffer(datagram)));
     }
 }

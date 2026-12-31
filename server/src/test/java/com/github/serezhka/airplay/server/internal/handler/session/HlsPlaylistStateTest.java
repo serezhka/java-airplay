@@ -5,6 +5,8 @@ import org.junit.jupiter.api.Test;
 import java.util.Base64;
 import java.util.List;
 
+import com.github.serezhka.airplay.server.internal.handler.util.PropertyListUtil;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -70,6 +72,38 @@ class HlsPlaylistStateTest {
                 "#EXTM3U\n#EXTINF:6.0,\nv.ts\n#EXT-X-ENDLIST\n");
         assertTrue(hls.hasCachedVideoMedia());
         assertEquals(1, hls.videoMediaUriCount());
+    }
+
+    @Test
+    void storeMasterPlaylistPrefetchesVideoBeforeXtagsAudio() throws Exception {
+        String filtered = """
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="en",DEFAULT=YES,URI="mlhls://localhost/itag/234/xtags/en/mediadata.m3u8"
+                #EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="avc1.4D401E,mp4a.40.2",AUDIO="234"
+                mlhls://localhost/itag/231/mediadata.m3u8
+                """;
+        List<String> remoteUris = HlsUriRewrite.extractMediaUris(filtered);
+        var hls = new HlsPlaylistState("mlhls://localhost/master.m3u8", "http://localhost:9/playlist/master.m3u8?session=sess");
+        hls.storeMasterPlaylist(filtered, remoteUris);
+
+        String first = hls.nextMediaUri();
+        assertEquals("mlhls://localhost/itag/231/mediadata.m3u8", first);
+        String second = hls.nextMediaUri();
+        assertEquals("mlhls://localhost/itag/234/xtags/en/mediadata.m3u8", second);
+    }
+
+    @Test
+    void fcupRequestUsesTheItemReverseSessionId() {
+        String xml = new String(PropertyListUtil.prepareEventRequest(
+                "play-1", "mlhls://localhost/itag/231/mediadata.m3u8", 2, 3));
+        assertEquals(2, xml.split("<integer>3</integer>", -1).length - 1, xml);
+    }
+
+    @Test
+    void videoFallbackIsASingleStep() {
+        var hls = new HlsPlaylistState("mlhls://localhost/master.m3u8", "http://localhost/playlist/master.m3u8?session=x");
+        assertTrue(hls.tryConsumeVideoFallback());
+        assertFalse(hls.tryConsumeVideoFallback());
     }
 
     @Test

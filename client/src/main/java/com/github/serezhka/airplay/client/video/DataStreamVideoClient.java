@@ -3,7 +3,6 @@ package com.github.serezhka.airplay.client.video;
 import com.github.serezhka.airplay.client.netty.NettyEventLoops;
 
 import com.github.serezhka.airplay.client.capture.CaptureSource;
-import com.github.serezhka.airplay.client.capture.CaptureSources;
 import com.github.serezhka.airplay.protocol.crypto.DataStreamCipher;
 import com.github.serezhka.airplay.protocol.mirror.H264SpsDimensions;
 import com.github.serezhka.airplay.protocol.mirror.MirrorPacketHeaders;
@@ -27,7 +26,9 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -55,8 +56,9 @@ public final class DataStreamVideoClient extends ChannelInboundHandlerAdapter im
     private volatile Channel channel;
     private volatile ChannelHandlerContext ctx;
     private volatile CaptureSource captureSource;
+    private volatile ScheduledFuture<?> keepalive;
     private volatile boolean sentCodecConfig;
-    private volatile boolean closed;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     public DataStreamVideoClient(String address, int port, DataStreamCipher cipher, long bootNanos)
             throws InterruptedException {
@@ -108,17 +110,33 @@ public final class DataStreamVideoClient extends ChannelInboundHandlerAdapter im
     public void channelActive(ChannelHandlerContext ctx) throws Exception {
         super.channelActive(ctx);
         this.ctx = ctx;
-        captureSource = CaptureSources.open(this::onAnnexBAccessUnit);
+        keepalive = MirrorVideoKeepalive.start(ctx, closed);
+        MirrorVideoKeepalive.openCaptureAsync(ctx, closed, this::onAnnexBAccessUnit, this::attachCapture);
     }
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         super.channelInactive(ctx);
+        closed.set(true);
+        MirrorVideoKeepalive.cancel(keepalive);
+        keepalive = null;
         stopCapture();
     }
 
+    private synchronized void attachCapture(CaptureSource src) {
+        if (closed.get()) {
+            try {
+                src.close();
+            } catch (Exception e) {
+                log.debug("CaptureSource stop: {}", e.toString());
+            }
+            return;
+        }
+        captureSource = src;
+    }
+
     private void onAnnexBAccessUnit(byte[] annexB) {
-        if (closed || ctx == null) {
+        if (closed.get() || ctx == null) {
             return;
         }
         List<MirrorVideoFraming.Nal> nals = MirrorVideoFraming.splitAnnexB(annexB);
@@ -173,13 +191,10 @@ public final class DataStreamVideoClient extends ChannelInboundHandlerAdapter im
 
     private void writeRaw(byte[] header, byte[] payload) {
         ChannelHandlerContext local = ctx;
-        if (local == null || closed) {
+        if (local == null || closed.get()) {
             return;
         }
-        byte[] packet = new byte[header.length + payload.length];
-        System.arraycopy(header, 0, packet, 0, header.length);
-        System.arraycopy(payload, 0, packet, header.length, payload.length);
-        local.writeAndFlush(Unpooled.wrappedBuffer(packet));
+        local.writeAndFlush(Unpooled.wrappedBuffer(header, payload));
         long n = packetsSent.incrementAndGet();
         if (n == 1 || n == 30 || n % 300 == 0) {
             log.info("DataStream packets sent={} lastLen={}", n, payload.length);
@@ -196,16 +211,15 @@ public final class DataStreamVideoClient extends ChannelInboundHandlerAdapter im
 
     @Override
     public void close() {
-        closed = true;
+        closed.set(true);
+        MirrorVideoKeepalive.cancel(keepalive);
+        keepalive = null;
         stopCapture();
         Channel ch = channel;
         if (ch != null) {
             ch.close();
         }
-        EventLoopGroup group = workerGroup;
-        if (group != null) {
-            group.shutdownGracefully(0, 2, TimeUnit.SECONDS);
-        }
+        // Shared event loop lives for the process; only the channel is closed.
     }
 
     private void closeQuietly() {
@@ -216,7 +230,7 @@ public final class DataStreamVideoClient extends ChannelInboundHandlerAdapter im
         }
     }
 
-    private void stopCapture() {
+    private synchronized void stopCapture() {
         CaptureSource src = captureSource;
         captureSource = null;
         if (src != null) {
@@ -229,7 +243,7 @@ public final class DataStreamVideoClient extends ChannelInboundHandlerAdapter im
     }
 
     private EventLoopGroup eventLoopGroup() {
-        return NettyEventLoops.create();
+        return NettyEventLoops.shared();
     }
 
     private Class<? extends SocketChannel> socketChannelClass() {

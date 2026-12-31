@@ -50,6 +50,11 @@ public final class MirrorPacketHeaders {
         return header;
     }
 
+    /** 128-byte keepalive with no payload ({@link MirrorPacketLayout#PAYLOAD_HEARTBEAT}). */
+    public static byte[] heartbeat() {
+        return legacy(0, MirrorPacketLayout.PAYLOAD_HEARTBEAT, 0);
+    }
+
     /**
      * Legacy FairPlay-style header (type-1 sets option {@link #CODEC_OPTION}
      * and float32 width/height at offset 16; type-0 keeps those zero).
