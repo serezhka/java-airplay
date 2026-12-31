@@ -33,6 +33,7 @@ public class FFmpegPlayer implements Playback {
     private static final int DEFER_CAP = 6 * 1024 * 1024;
 
     private final int fps;
+    private final boolean fullscreen;
     private final FfmpegHlsPipeline hls = new FfmpegHlsPipeline();
     private final PictureHandoff handoff = new PictureHandoff();
     private final ScheduledExecutorService handoffExec = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -62,11 +63,17 @@ public class FFmpegPlayer implements Playback {
     private volatile Double pendingStartSeekSeconds;
 
     public FFmpegPlayer() {
-        this(60);
+        this(60, true);
     }
 
     public FFmpegPlayer(int fps) {
+        this(fps, true);
+    }
+
+    public FFmpegPlayer(int fps, boolean fullscreen) {
         this.fps = fps;
+        this.fullscreen = fullscreen;
+        hls.setFullscreen(fullscreen);
         hls.setOnEnded(() -> observer.onEnded());
         hls.setOnPresented(() -> {
             releaseCoverAfter(0);
@@ -74,7 +81,7 @@ public class FFmpegPlayer implements Playback {
         });
         hls.setOnSeekDisplayed(() -> observer.onSeekDisplayed());
         Runtime.getRuntime().addShutdownHook(new Thread(this::shutdownQuietly, "ffmpeg-player-shutdown"));
-        log.info("FFmpeg debug log: {}", NativeProcessLog.playerLogFile("ffmpeg"));
+        log.info("FFmpeg debug log: {}; fullscreen={}", NativeProcessLog.playerLogFile("ffmpeg"), fullscreen);
     }
 
     /** Parked/paused ffplay ignores SIGTERM until CONT; tear children down if the JVM exits. */
@@ -408,7 +415,7 @@ public class FFmpegPlayer implements Playback {
         stopVideoProcessLocked();
         try {
             // Video-only: -an + dummy SDL audio (see FfplayProcess.applyDisplayEnv).
-            h264Process = FfplayProcess.startH264Pipe(this.fps);
+            h264Process = FfplayProcess.startH264Pipe(this.fps, this.fullscreen);
             h264Out = h264Process.getOutputStream();
             lastVideoFlushNanos = 0;
         } catch (IOException e) {

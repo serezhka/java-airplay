@@ -62,7 +62,7 @@ public class GstPlayer implements Playback {
     private final JFrame window;
     private final Component mirrorView;
     private final Runnable attachWindow;
-    private final boolean nativeFullscreen;
+    private final boolean fullscreen;
     private final boolean useD3d11;
 
     private final AppSrc h264Src;
@@ -96,10 +96,14 @@ public class GstPlayer implements Playback {
     private AudioStreamInfo.CompressionType audioCompressionType;
 
     public GstPlayer() {
-        this(60);
+        this(60, true);
     }
 
     public GstPlayer(int fps) {
+        this(fps, true);
+    }
+
+    public GstPlayer(int fps, boolean fullscreen) {
         log.info("GStreamer debug log: {}", NativeProcessLog.playerLogFile("gstreamer"));
         hls.setOnEnded(() -> observer.onEnded());
         hls.setOnPresented(() -> {
@@ -111,7 +115,9 @@ public class GstPlayer implements Playback {
         boolean useXimage = GstVideoSinkFactory.hasXimage();
         boolean forceAppsink = Boolean.parseBoolean(System.getProperty("airplay.gst.appsink", "false"))
                 || Boolean.parseBoolean(System.getenv().getOrDefault("AIRPLAY_GST_APPSINK", "false"));
-        nativeFullscreen = useD3d11 && !forceAppsink;
+        this.fullscreen = fullscreen && !forceAppsink;
+        GstFullscreenWindow.preferExclusive(this.fullscreen);
+        hls.setFullscreen(this.fullscreen);
         String sinkLaunch;
         if (forceAppsink) {
             sinkLaunch = " ! fakesink name=sink sync=false async=false";
@@ -129,9 +135,10 @@ public class GstPlayer implements Playback {
         String audioSink = forceAppsink
                 ? "fakesink sync=false async=false"
                 : "autoaudiosink sync=false";
-        log.info("GStreamer video sink: {}; audio sink: {}",
+        log.info("GStreamer video sink: {}; audio sink: {}; fullscreen={}",
                 forceAppsink ? "fakesink(forced)" : useD3d11 ? "d3d11videosink" : useXimage ? "ximagesink" : "appsink",
-                forceAppsink ? "fakesink(forced)" : "autoaudiosink");
+                forceAppsink ? "fakesink(forced)" : "autoaudiosink",
+                this.fullscreen);
         // Never leaky before avdec — mid-GOP drops freeze / ghost the picture.
         // Cap display latency after decode; videoflip kept for orientation.
         h264Pipeline = (Pipeline) Gst.parseLaunch(
@@ -613,6 +620,6 @@ public class GstPlayer implements Playback {
     }
 
     boolean isFullscreenConfigured() {
-        return nativeFullscreen || window != null && window.isUndecorated() && !window.isResizable();
+        return fullscreen && window != null && window.isUndecorated() && !window.isResizable();
     }
 }

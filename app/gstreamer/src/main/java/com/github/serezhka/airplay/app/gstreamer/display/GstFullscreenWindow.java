@@ -1,5 +1,7 @@
 package com.github.serezhka.airplay.app.gstreamer.display;
 
+import com.github.serezhka.airplay.app.common.support.PlayerWindowDefaults;
+
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.ComponentAdapter;
@@ -7,11 +9,12 @@ import java.awt.event.ComponentEvent;
 import java.awt.image.BufferedImage;
 
 /**
- * One fullscreen frame for mirror and streamed video.
+ * One frame for mirror and streamed video.
  * <p>
  * Both pictures stay in the frame. A switch raises the layer that should be seen.
- * The frame is not hidden, resized, or taken out of fullscreen between pictures —
- * that is what flashes the desktop and lets a sink open a second window.
+ * The frame is not hidden or replaced between pictures — that flashes the desktop
+ * and lets a sink open a second window. {@code airplay.fullscreen=false} keeps this
+ * same frame, decorated and resizable, instead of exclusive fullscreen.
  */
 public final class GstFullscreenWindow {
 
@@ -27,14 +30,24 @@ public final class GstFullscreenWindow {
     private static StillCanvas still;
     private static boolean revealed;
     private static boolean correcting;
+    /** Exclusive fullscreen. Set before the frame is created. */
+    private static boolean exclusive = true;
 
-    /** One undecorated frame for mirror and streamed video. */
+    /**
+     * Exclusive fullscreen, or a decorated resizable window.
+     * Must be set before {@link #host()} creates the frame.
+     */
+    public static synchronized void preferExclusive(boolean exclusiveFullscreen) {
+        exclusive = exclusiveFullscreen;
+    }
+
+    /** One frame for mirror and streamed video. */
     public static synchronized JFrame host() {
         if (host == null) {
             JFrame window = new JFrame("JavaAirPlay");
-            window.setUndecorated(true);
-            window.setAlwaysOnTop(true);
-            window.setResizable(false);
+            window.setUndecorated(exclusive);
+            window.setAlwaysOnTop(exclusive);
+            window.setResizable(!exclusive);
             window.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
             window.getContentPane().setBackground(Color.BLACK);
             window.getContentPane().setLayout(new BorderLayout());
@@ -256,9 +269,17 @@ public final class GstFullscreenWindow {
         if (host == null) {
             return;
         }
-        // Enter fullscreen once. A later picture must not send the request again:
+        // Map the frame once. A later picture must not send the request again:
         // the window manager drops and re-adds the frame, and the desktop shows through.
         if (revealed) {
+            return;
+        }
+        if (!exclusive) {
+            host.setSize(PlayerWindowDefaults.WIDTH, PlayerWindowDefaults.HEIGHT);
+            host.setLocationRelativeTo(null);
+            host.setVisible(true);
+            revealed = true;
+            fillAll();
             return;
         }
         Rectangle bounds = screenBounds();
@@ -282,6 +303,9 @@ public final class GstFullscreenWindow {
     }
 
     private static void enterFullscreen() {
+        if (!exclusive) {
+            return;
+        }
         String os = System.getProperty("os.name", "");
         if (os.toLowerCase().contains("linux")) {
             X11NetWm.setFullscreen(host, true);
@@ -298,7 +322,7 @@ public final class GstFullscreenWindow {
     }
 
     private static void leaveFullscreen() {
-        if (host == null || !host.isDisplayable()) {
+        if (!exclusive || host == null || !host.isDisplayable()) {
             return;
         }
         String os = System.getProperty("os.name", "");
@@ -327,7 +351,12 @@ public final class GstFullscreenWindow {
         }
         correcting = true;
         try {
-            host.setBounds(screenBounds());
+            if (exclusive) {
+                host.setBounds(screenBounds());
+            } else {
+                host.setSize(PlayerWindowDefaults.WIDTH, PlayerWindowDefaults.HEIGHT);
+                host.setLocationRelativeTo(null);
+            }
         } finally {
             correcting = false;
         }

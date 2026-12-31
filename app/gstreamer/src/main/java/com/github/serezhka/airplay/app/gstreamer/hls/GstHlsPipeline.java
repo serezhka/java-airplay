@@ -92,6 +92,7 @@ public final class GstHlsPipeline {
     private volatile boolean mediaClockTrusted;
     private final ScrubClock scrubClock = new ScrubClock();
     private volatile double volumeLinear = 1.0;
+    private volatile boolean fullscreen = true;
     private volatile int pipelineGeneration;
     /** Ignore bus EOS/errors while a new item URI is applied on the same playbin. */
     private volatile long ignoreBusUntilNanos;
@@ -110,6 +111,11 @@ public final class GstHlsPipeline {
     /** CONTINUITY bus spam can stall the JVM logger; coalesce. */
     private long lastContinuityLogNanos;
     private int continuitySuppressed;
+
+    /** Exclusive fullscreen vs decorated resizable window ({@code airplay.fullscreen}). */
+    public void setFullscreen(boolean fullscreen) {
+        this.fullscreen = fullscreen;
+    }
 
     public void start(String playlistUri, double volumeLinear) {
         // Build on the GStreamer service thread — never on Netty (same rule as teardown).
@@ -183,6 +189,7 @@ public final class GstHlsPipeline {
         log.info("HLS pipeline using playbin3 headless={}", headless);
 
         if (!headless && display != null && display.overlay() && display.canvas() != null) {
+            GstFullscreenWindow.preferExclusive(fullscreen);
             hlsCanvas = display.canvas();
             Element overlaySink = GstVideoSinkFactory.overlayTarget(videoSink, "hls-sink");
             hlsOverlay = VideoOverlay.wrap(overlaySink);
