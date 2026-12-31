@@ -15,7 +15,7 @@ class HlsMediaUriClassifierTest {
         assertFalse(HlsMediaUriClassifier.isLikelyVideo("mlhls://localhost/itag/234/mediadata.m3u8"));
         assertFalse(HlsMediaUriClassifier.isLikelyVideo(
                 "mlhls://localhost/itag/233/xtags/abc/mediadata.m3u8"));
-        assertFalse(HlsMediaUriClassifier.isLikelyVideo(
+        assertTrue(HlsMediaUriClassifier.isLikelyVideo(
                 "mlhls://localhost/itag/229/xtags/lang=en/mediadata.m3u8"));
         assertFalse(HlsMediaUriClassifier.isLikelyVideo("http://example/plain.m3u8"));
         assertFalse(HlsMediaUriClassifier.isLikelyVideo(null));

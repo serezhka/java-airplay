@@ -2,32 +2,34 @@ package com.github.serezhka.airplay.server.internal.handler.session;
 
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Rewrites absolute CDN segment URIs in HLS media playlists onto a local HTTP
- * fetch path, and downloads upstream over {@link HttpClient}.
+ * fetch path, and downloads upstream without a dual-stack DNS stall.
  * <p>
- * Native GST/FFmpeg HTTP stacks often prefer IPv6 and hit RST on googlevideo;
- * the JDK client prefers IPv4 by default ({@code preferIPv6Addresses=false}),
- * which matches the MSE {@code /hls?u=} path.
+ * The fetch resolves IPv4 first and connects to that address, matching the
+ * {@code /hls?u=} path used by the browser player.
  */
 public final class HlsCdnProxy {
 
     public static final int MAX_BYTES = 32 * 1024 * 1024;
 
-    private static final HttpClient HTTP = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
+    private static final ExecutorService FETCH = Executors.newCachedThreadPool(r -> {
+        Thread thread = new Thread(r, "hls-cdn-fetch");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private HlsCdnProxy() {
+    }
+
+    /** Upstream response after redirects. */
+    public record Fetched(int status, byte[] body, String contentType, String contentRange, String location) {
     }
 
     /**
@@ -114,13 +116,14 @@ public final class HlsCdnProxy {
         return head.startsWith("#EXTM3U");
     }
 
-    public static CompletableFuture<HttpResponse<byte[]>> fetchAsync(String upstream, Optional<String> range) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(upstream))
-                .timeout(Duration.ofSeconds(20))
-                .header("User-Agent", "airplay-hls-cdn-proxy")
-                .GET();
-        range.filter(r -> !r.isBlank()).ifPresent(r -> builder.header("Range", r));
-        return HTTP.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+    public static CompletableFuture<Fetched> fetchAsync(String upstream, Optional<String> range) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return HlsCdnFetch.get(upstream, range);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        }, FETCH);
     }
 
     public static String proxyPrefix(String playlistBaseUrl, String sessionId) {

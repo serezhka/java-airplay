@@ -4,14 +4,21 @@ import com.github.serezhka.airplay.server.internal.handler.audio.AudioControlHan
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.socket.DatagramChannel;
 import lombok.extern.slf4j.Slf4j;
 
 import java.net.InetSocketAddress;
 
+/**
+ * AirPlay audio control UDP (timing / sync from the sender). Bound alongside the data
+ * port advertised in SETUP; inbound packets are observed only (no RTP retransmit path).
+ */
 @Slf4j
 public class AudioControlServer implements Runnable {
+
+    private static final int UDP_RCVBUF_BYTES = 2 * 1024 * 1024;
 
     private Thread thread;
     private int port;
@@ -46,6 +53,7 @@ public class AudioControlServer implements Runnable {
             bootstrap
                     .group(workerGroup)
                     .channel(NettyEventLoops.datagramChannelClass())
+                    .option(ChannelOption.SO_RCVBUF, UDP_RCVBUF_BYTES)
                     .localAddress(new InetSocketAddress(0))
                     .handler(new ChannelInitializer<DatagramChannel>() {
                         @Override

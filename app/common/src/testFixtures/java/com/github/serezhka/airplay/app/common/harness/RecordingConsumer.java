@@ -96,6 +96,11 @@ public final class RecordingConsumer implements Playback {
     }
 
     @Override
+    public void onHlsClientDisconnected() {
+        events.add("hlsClientDisconnected");
+    }
+
+    @Override
     public void onPlaylistContent(String playlistUri, String content) {
         events.add("playlistContent");
     }
