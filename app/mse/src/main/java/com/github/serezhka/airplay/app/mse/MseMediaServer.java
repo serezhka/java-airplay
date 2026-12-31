@@ -40,17 +40,15 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
+import com.github.serezhka.airplay.app.common.hls.HlsPlaybackClock;
 import com.github.serezhka.airplay.app.common.hls.HlsPlaybackMath;
+import com.github.serezhka.airplay.server.internal.handler.session.HlsCdnProxy;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -78,6 +76,13 @@ final class MseMediaServer implements AutoCloseable {
      * permanent black/Starting window in testing). Keep about half a second at 30fps.
      */
     private static final int MAX_PENDING_NAL_FRAMES = 16;
+    /** Deferred remirror waits out the HLS hold; keep about a GOP so commit still has SPS/IDR. */
+    private static final int MAX_DEFERRED_NAL_FRAMES = 180;
+    /** Phone 1080p GOPs exceed the cold-start 512 KiB cap during the 3 s hold. */
+    private static final int MAX_DEFERRED_NAL_BYTES = 4 * 1024 * 1024;
+    /** ~0.5s of stereo ALAC/AAC AUs while /audio WS is still connecting after late control. */
+    private static final int MAX_PENDING_AUDIO_AUS = 64;
+    private static final int MAX_PENDING_AUDIO_BYTES = 256 * 1024;
 
     private final EventLoopGroup boss = NettyEventLoops.create();
     private final EventLoopGroup worker = NettyEventLoops.create();
@@ -89,17 +94,25 @@ final class MseMediaServer implements AutoCloseable {
     private volatile CountDownLatch pageReady = new CountDownLatch(1);
     private final AtomicReference<PlaybackSnapshot> lastPlayback =
             new AtomicReference<>(new PlaybackSnapshot(0, 0, 0, "idle"));
-    private final HttpClient hlsHttp = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build();
     private final Object pendingNalsLock = new Object();
     private final ArrayDeque<byte[]> pendingNals = new ArrayDeque<>();
     private int pendingNalBytes;
+    private final Object artworkLock = new Object();
+    private volatile byte[] artworkBytes;
+    private volatile String artworkMime = "image/jpeg";
+    private final Object pendingAudioLock = new Object();
+    private final ArrayDeque<byte[]> pendingAudioAus = new ArrayDeque<>();
+    private int pendingAudioBytes;
+    /**
+     * Last {@code configureAac}/{@code configureAlac} JSON. Music SETUP often races ahead of
+     * Chromium /control — replayed from {@link #resyncPresentationToControlClients()}.
+     */
+    private volatile String lastAudioConfigureJson;
 
     private volatile int port = -1;
     private volatile boolean hlsActive;
     private volatile boolean mirrorActive;
+    private volatile boolean mirrorDeferred;
     /** Last mirror fps / HLS URI so a late Chromium control socket can catch up. */
     private volatile int lastMirrorFps = 30;
     private volatile String lastHlsPlaylistUri;
@@ -121,12 +134,12 @@ final class MseMediaServer implements AutoCloseable {
     private volatile int activeHlsEpoch;
     private volatile boolean hlsPaused;
     private volatile boolean hlsEnded;
-    private volatile double positionBaseSeconds;
-    private volatile long positionAnchorNanos;
-    private volatile double scrubHoldSeconds = -1;
-    private volatile long scrubHoldUntilNanos;
+    private final HlsPlaybackClock clock = new HlsPlaybackClock();
 
     private volatile Runnable onEnded = () -> {};
+    private volatile Runnable onPresented = () -> {};
+    /** Last {@code presented} from the page; reset when a new picture mode starts. */
+    private volatile boolean picturePresented;
 
     void start(Path assetDir) throws InterruptedException, IOException {
         loadAssets(assetDir);
@@ -183,14 +196,33 @@ final class MseMediaServer implements AutoCloseable {
         pageReady = new CountDownLatch(1);
     }
 
+    void deferMirror(int fps) {
+        mirrorDeferred = true;
+        lastMirrorFps = fps > 0 ? fps : 30;
+    }
+
+    void cancelDeferredMirror() {
+        mirrorDeferred = false;
+        if (!mirrorActive) {
+            clearPendingNals();
+        }
+    }
+
     void startMirror(int fps) {
+        // Deferred remirror already buffered SPS/IDR while the HLS hold stayed up.
+        // Clearing that GOP here leaves jmuxer with only later P-frames and a frozen hold.
+        boolean keepDeferredGop = mirrorDeferred;
+        mirrorDeferred = false;
         mirrorActive = true;
         lastMirrorFps = fps > 0 ? fps : 30;
         lastMirrorEpoch = mirrorEpoch.incrementAndGet();
         lastHlsPlaylistUri = null;
-        lastCodecAnnexB = null;
+        picturePresented = false;
+        if (!keepDeferredGop) {
+            lastCodecAnnexB = null;
+            clearPendingNals();
+        }
         clearHlsClock(false);
-        clearPendingNals();
         if (!hasControlClient()) {
             log.warn("MSE startMirror with no control client — Chromium page not connected");
         }
@@ -199,7 +231,9 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     void stopMirror() {
+        mirrorDeferred = false;
         mirrorActive = false;
+        picturePresented = false;
         lastCodecAnnexB = null;
         clearPendingNals();
         closeMirrorClients();
@@ -208,8 +242,8 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     /**
-     * Chromium often connects /control after SETUP already called {@link #startMirror}/{@link #startHls}.
-     * Re-push the active presentation so the page opens /mirror or loads HLS (avoids a black idle window).
+     * Chromium often connects /control after SETUP already called {@link #startMirror}/{@link #startHls}
+     * / audio configure. Re-push the active presentation so the page catches up.
      */
     void resyncPresentationToControlClients() {
         if (!hasControlClient()) {
@@ -219,6 +253,8 @@ final class MseMediaServer implements AutoCloseable {
             log.info("MSE resync startMirror → late control client (fps={} epoch={})",
                     lastMirrorFps, lastMirrorEpoch);
             sendStartMirrorControl(lastMirrorFps, lastMirrorEpoch);
+            // Mirror also needs AAC/ALAC configure when audio SETUP raced ahead of /control.
+            pushAudioConfigureIfPresent();
             applyVolume();
             return;
         }
@@ -228,13 +264,60 @@ final class MseMediaServer implements AutoCloseable {
             sendControl("{\"cmd\":\"startHls\",\"url\":" + jsonString(proxied)
                     + ",\"epoch\":" + activeHlsEpoch + "}");
             applyVolume();
+            return;
         }
+        // Audio-only Music: no mirror/HLS — still must replay configure.
+        if (pushAudioConfigureIfPresent()) {
+            log.info("MSE resync audio configure → late control client");
+        }
+        applyVolume();
+    }
+
+    private boolean pushAudioConfigureIfPresent() {
+        String json = lastAudioConfigureJson;
+        if (json == null || json.isBlank()) {
+            return false;
+        }
+        sendControl(json);
+        return true;
+    }
+
+    /** Test hook: last audio configure command, or null. */
+    String lastAudioConfigureJson() {
+        return lastAudioConfigureJson;
+    }
+
+    boolean hasAudioClient() {
+        return !audioClients.isEmpty();
     }
 
     private void sendStartMirrorControl(int fps, int epoch) {
+        clearArtwork();
         sendControl("{\"cmd\":\"startMirror\",\"wsUrl\":\"" + mirrorWsUrl()
                 + "\",\"audioWsUrl\":\"" + audioWsUrl() + "\",\"fps\":" + fps
                 + ",\"epoch\":" + epoch + "}");
+    }
+
+    /**
+     * Hold album artwork from RTSP for audio-only sessions. Served at {@code GET /artwork};
+     * not pushed to the page (no cover rendering in the MSE player).
+     */
+    void setArtwork(String mimeType, byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            clearArtwork();
+            return;
+        }
+        synchronized (artworkLock) {
+            artworkBytes = bytes.clone();
+            artworkMime = mimeType == null || mimeType.isBlank() ? "image/jpeg" : mimeType;
+        }
+        log.debug("MSE artwork held {} bytes mime={}", bytes.length, artworkMime);
+    }
+
+    void clearArtwork() {
+        synchronized (artworkLock) {
+            artworkBytes = null;
+        }
     }
 
     /**
@@ -242,25 +325,37 @@ final class MseMediaServer implements AutoCloseable {
      * {@code codec} is {@code aac-eld}, {@code aac-lc}, or {@code none} to tear down.
      */
     void configureAac(String codec, int sampleRate, int channels, byte[] asc) {
-        StringBuilder sb = new StringBuilder(128);
+        StringBuilder sb = new StringBuilder(160);
         sb.append("{\"cmd\":\"configureAac\",\"codec\":").append(jsonString(codec == null ? "none" : codec))
                 .append(",\"sampleRate\":").append(sampleRate)
                 .append(",\"channels\":").append(channels)
-                .append(",\"ascHex\":").append(jsonString(toHex(asc)));
+                .append(",\"ascHex\":").append(jsonString(toHex(asc)))
+                .append(",\"audioWsUrl\":").append(jsonString(audioWsUrl()));
         sb.append('}');
-        sendControl(sb.toString());
+        String json = sb.toString();
+        if (codec == null || "none".equals(codec)) {
+            lastAudioConfigureJson = null;
+            clearPendingAudio();
+        } else {
+            lastAudioConfigureJson = json;
+        }
+        sendControl(json);
     }
 
     /** Tell the page to open pure-JS ALAC with the 24-byte ALACSpecificConfig. */
     void configureAlac(int sampleRate, int channels, byte[] cookie) {
-        sendControl("{\"cmd\":\"configureAlac\",\"sampleRate\":" + sampleRate
+        String json = "{\"cmd\":\"configureAlac\",\"sampleRate\":" + sampleRate
                 + ",\"channels\":" + channels
-                + ",\"cookieHex\":" + jsonString(toHex(cookie)) + "}");
+                + ",\"cookieHex\":" + jsonString(toHex(cookie))
+                + ",\"audioWsUrl\":" + jsonString(audioWsUrl()) + "}";
+        lastAudioConfigureJson = json;
+        sendControl(json);
     }
+
 
     /** Send one raw AAC or ALAC access unit to the page for in-browser decode. */
     void sendAudioAu(byte[] au, int offset, int length) {
-        if (au == null || length <= 0 || audioClients.isEmpty()) {
+        if (au == null || length <= 0) {
             return;
         }
         int off = Math.max(0, offset);
@@ -268,7 +363,55 @@ final class MseMediaServer implements AutoCloseable {
         if (len <= 0) {
             return;
         }
+        if (audioClients.isEmpty()) {
+            bufferPendingAudio(au, off, len);
+            return;
+        }
         audioClients.writeAndFlush(new BinaryWebSocketFrame(Unpooled.copiedBuffer(au, off, len)));
+    }
+
+    private void bufferPendingAudio(byte[] au, int off, int len) {
+        byte[] copy = new byte[len];
+        System.arraycopy(au, off, copy, 0, len);
+        synchronized (pendingAudioLock) {
+            while ((pendingAudioBytes + copy.length > MAX_PENDING_AUDIO_BYTES
+                    || pendingAudioAus.size() >= MAX_PENDING_AUDIO_AUS) && !pendingAudioAus.isEmpty()) {
+                byte[] dropped = pendingAudioAus.removeFirst();
+                pendingAudioBytes -= dropped.length;
+            }
+            pendingAudioAus.addLast(copy);
+            pendingAudioBytes += copy.length;
+        }
+    }
+
+    private void flushPendingAudio() {
+        ArrayDeque<byte[]> batch;
+        synchronized (pendingAudioLock) {
+            if (pendingAudioAus.isEmpty()) {
+                return;
+            }
+            batch = new ArrayDeque<>(pendingAudioAus);
+            pendingAudioAus.clear();
+            pendingAudioBytes = 0;
+        }
+        log.info("MSE flushing {} buffered audio AU(s) to late /audio client", batch.size());
+        for (byte[] au : batch) {
+            audioClients.writeAndFlush(new BinaryWebSocketFrame(Unpooled.copiedBuffer(au)));
+        }
+    }
+
+    private void clearPendingAudio() {
+        synchronized (pendingAudioLock) {
+            pendingAudioAus.clear();
+            pendingAudioBytes = 0;
+        }
+    }
+
+    /** Test hook: AUs waiting for the first /audio WebSocket. */
+    int pendingAudioAuCount() {
+        synchronized (pendingAudioLock) {
+            return pendingAudioAus.size();
+        }
     }
 
     private static String toHex(byte[] bytes) {
@@ -287,13 +430,13 @@ final class MseMediaServer implements AutoCloseable {
         activeHlsEpoch = epoch;
         hlsActive = true;
         mirrorActive = false;
+        mirrorDeferred = false;
         lastHlsPlaylistUri = playlistUri;
+        picturePresented = false;
         hlsPaused = false;
         hlsEnded = false;
         mediaDurationHint = 0;
-        positionBaseSeconds = 0;
-        positionAnchorNanos = System.nanoTime();
-        scrubHoldSeconds = -1;
+        clock.start(0);
         // Publish rate=1 immediately — waiting for hls.js readyState made YouTube /stop
         // the item before the first frame (black Chrome on the next video).
         lastPlayback.set(new PlaybackSnapshot(0, 0, 1, "hls"));
@@ -302,6 +445,7 @@ final class MseMediaServer implements AutoCloseable {
         // Same-origin proxy: Chromium page cannot fetch AirPlay :control /playlist (no CORS)
         // and cannot fetch googlevideo segment URLs either.
         String proxied = hlsProxyUrl(playlistUri);
+        clearArtwork();
         sendControl("{\"cmd\":\"startHls\",\"url\":" + jsonString(proxied)
                 + ",\"epoch\":" + epoch + "}");
         applyVolume();
@@ -319,10 +463,18 @@ final class MseMediaServer implements AutoCloseable {
         sendControl("{\"cmd\":\"stopHls\",\"epoch\":" + epoch + "}");
     }
 
+    void clearHold() {
+        sendControl("{\"cmd\":\"clearHold\"}");
+    }
+
     void stopAll() {
+        mirrorDeferred = false;
         mirrorActive = false;
+        picturePresented = false;
         clearHlsClock(true);
         clearPendingNals();
+        clearArtwork();
+        lastAudioConfigureJson = null;
         closeMirrorClients();
         closeAudioClients();
         sendControl("{\"cmd\":\"stopAll\"}");
@@ -330,13 +482,11 @@ final class MseMediaServer implements AutoCloseable {
 
     void pause() {
         if (hlsActive) {
-            positionBaseSeconds = currentHlsPositionSeconds();
-            positionAnchorNanos = 0;
+            clock.pause();
             hlsPaused = true;
-            scrubHoldSeconds = -1;
             double dur = hlsDurationSeconds();
-            lastPlayback.set(new PlaybackSnapshot(dur, positionBaseSeconds, 0, "hls"));
-            log.debug("MSE HLS pause at {}s", positionBaseSeconds);
+            lastPlayback.set(new PlaybackSnapshot(dur, clock.positionSeconds(), 0, "hls"));
+            log.debug("MSE HLS pause at {}s", clock.positionSeconds());
         }
         sendControl("{\"cmd\":\"pause\"}");
     }
@@ -344,10 +494,10 @@ final class MseMediaServer implements AutoCloseable {
     void resume() {
         if (hlsActive && !hlsEnded) {
             hlsPaused = false;
-            positionAnchorNanos = System.nanoTime();
+            clock.resume();
             double dur = hlsDurationSeconds();
-            lastPlayback.set(new PlaybackSnapshot(dur, positionBaseSeconds, 1, "hls"));
-            log.debug("MSE HLS resume from {}s", positionBaseSeconds);
+            lastPlayback.set(new PlaybackSnapshot(dur, clock.positionSeconds(), 1, "hls"));
+            log.debug("MSE HLS resume from {}s", clock.positionSeconds());
         }
         sendControl("{\"cmd\":\"resume\"}");
     }
@@ -358,13 +508,10 @@ final class MseMediaServer implements AutoCloseable {
             return;
         }
         if (hlsActive) {
-            positionBaseSeconds = seconds;
-            positionAnchorNanos = System.nanoTime();
             // Match GST: scrub leaves the transport playing (leading rate=0 is not a pause).
             hlsPaused = false;
             hlsEnded = false;
-            scrubHoldSeconds = seconds;
-            scrubHoldUntilNanos = System.nanoTime() + 1_500_000_000L;
+            clock.seekUntilPicture(seconds);
             double dur = hlsDurationSeconds();
             lastPlayback.set(new PlaybackSnapshot(dur, seconds, 1, "hls"));
             log.debug("MSE HLS seek to {}s", seconds);
@@ -387,11 +534,21 @@ final class MseMediaServer implements AutoCloseable {
         this.onEnded = onEnded == null ? () -> {} : onEnded;
     }
 
+    void setOnPresented(Runnable onPresented) {
+        this.onPresented = onPresented == null ? () -> {} : onPresented;
+    }
+
 
     void noteMediaDuration(double seconds) {
         if (seconds > mediaDurationHint) {
             mediaDurationHint = seconds;
+            clock.setDurationSeconds(seconds);
         }
+    }
+
+    /** Test hook: first picture arrived, start the shared HLS clock. */
+    void noteHlsPresented() {
+        clock.notePresented();
     }
 
     boolean isHlsActive() {
@@ -399,16 +556,28 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     boolean isMirrorActive() {
-        return mirrorActive;
+        return mirrorActive || mirrorDeferred;
+    }
+
+    boolean isMirrorDeferred() {
+        return mirrorDeferred;
+    }
+
+    boolean isPicturePresented() {
+        return picturePresented;
+    }
+
+    int pendingNalCount() {
+        synchronized (pendingNalsLock) {
+            return pendingNals.size();
+        }
     }
 
     private void clearHlsClock(boolean resetSnapshot) {
         hlsActive = false;
         hlsPaused = false;
         hlsEnded = false;
-        positionBaseSeconds = 0;
-        positionAnchorNanos = 0;
-        scrubHoldSeconds = -1;
+        clock.stop();
         if (resetSnapshot) {
             lastHlsPlaylistUri = null;
             lastPlayback.set(new PlaybackSnapshot(0, 0, 0, "idle"));
@@ -421,20 +590,11 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     double currentHlsPositionSeconds() {
-        if (scrubHoldSeconds >= 0 && System.nanoTime() < scrubHoldUntilNanos) {
-            return scrubHoldSeconds;
-        }
-        scrubHoldSeconds = -1;
-        if (hlsPaused || hlsEnded || positionAnchorNanos == 0) {
-            return Math.max(0, positionBaseSeconds);
-        }
-        double elapsed = (System.nanoTime() - positionAnchorNanos) / 1_000_000_000.0;
-        double wall = Math.max(0, positionBaseSeconds + elapsed);
         double dur = hlsDurationSeconds();
         if (dur > 0) {
-            wall = Math.min(wall, dur);
+            clock.setDurationSeconds(dur);
         }
-        return wall;
+        return clock.positionSeconds();
     }
 
     void sendNal(byte[] nal) {
@@ -445,7 +605,7 @@ final class MseMediaServer implements AutoCloseable {
             lastCodecAnnexB = nal.clone();
         }
         if (mirrorClients.isEmpty()) {
-            if (mirrorActive) {
+            if (mirrorActive || mirrorDeferred) {
                 bufferPendingNal(nal);
             }
             return;
@@ -462,8 +622,13 @@ final class MseMediaServer implements AutoCloseable {
                 pendingNals.clear();
                 pendingNalBytes = 0;
             }
-            while ((pendingNalBytes + copy.length > MAX_PENDING_NAL_BYTES
-                    || pendingNals.size() >= MAX_PENDING_NAL_FRAMES) && !pendingNals.isEmpty()) {
+            // Until /mirror connects, keep the deferred GOP. Dropping to the cold-start
+            // cap of 16 after commit leaves jmuxer with P-frames and a frozen hold.
+            boolean keepBacklog = mirrorDeferred || (mirrorActive && mirrorClients.isEmpty());
+            int frameCap = keepBacklog ? MAX_DEFERRED_NAL_FRAMES : MAX_PENDING_NAL_FRAMES;
+            int byteCap = keepBacklog ? MAX_DEFERRED_NAL_BYTES : MAX_PENDING_NAL_BYTES;
+            while ((pendingNalBytes + copy.length > byteCap
+                    || pendingNals.size() >= frameCap) && !pendingNals.isEmpty()) {
                 byte[] dropped = pendingNals.removeFirst();
                 pendingNalBytes -= dropped.length;
             }
@@ -547,6 +712,7 @@ final class MseMediaServer implements AutoCloseable {
     }
 
     private void closeAudioClients() {
+        clearPendingAudio();
         for (Channel ch : audioClients.toArray(new Channel[0])) {
             ch.writeAndFlush(new CloseWebSocketFrame()).addListener(ChannelFutureListener.CLOSE);
         }
@@ -736,19 +902,34 @@ final class MseMediaServer implements AutoCloseable {
                         flushPendingNals();
                     } else if ("/audio".equals(path)) {
                         audioClients.add(ctx.channel());
-                        log.debug("MSE audio client {}", ctx.channel().remoteAddress());
+                        log.info("MSE audio client connected {}", ctx.channel().remoteAddress());
+                        flushPendingAudio();
                     } else {
                         controlClients.add(ctx.channel());
                         log.info("MSE control client connected");
                         applyVolume();
-                        // Do not resync here — page emits ready next; a second startMirror would
-                        // tear down the first /mirror WS after NALs were already flushed into it.
+                        // Full presentation resync waits for page "ready" (see handleControlMessage).
                     }
                 });
                 return;
             }
             if (request.method() != HttpMethod.GET) {
                 writeHttp(ctx, request, HttpResponseStatus.METHOD_NOT_ALLOWED, new byte[0], "text/plain");
+                return;
+            }
+            if ("/artwork".equals(path)) {
+                byte[] art;
+                String mime;
+                synchronized (artworkLock) {
+                    art = artworkBytes;
+                    mime = artworkMime;
+                }
+                if (art == null || art.length == 0) {
+                    writeHttp(ctx, request, HttpResponseStatus.NOT_FOUND,
+                            "no artwork".getBytes(StandardCharsets.UTF_8), "text/plain");
+                    return;
+                }
+                writeHttp(ctx, request, HttpResponseStatus.OK, art, mime);
                 return;
             }
             if ("/hls".equals(path)) {
@@ -803,15 +984,9 @@ final class MseMediaServer implements AutoCloseable {
                 });
                 return;
             }
-            // Never hlsHttp.send() on the Netty event loop: a slow mediadata/FCUP refresh
+            // Never fetch on the Netty event loop: a slow mediadata/FCUP refresh
             // during scrub stalls control WS + every other /hls fetch (cascade timeouts).
-            hlsHttp.sendAsync(
-                            HttpRequest.newBuilder(upstreamUri)
-                                    .timeout(Duration.ofSeconds(20))
-                                    .header("User-Agent", "airplay-mse-hls-proxy")
-                                    .GET()
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofByteArray())
+            HlsCdnProxy.fetchAsync(upstream, java.util.Optional.ofNullable(request.headers().get(HttpHeaderNames.RANGE)))
                     .whenComplete((upstreamResponse, err) -> ctx.channel().eventLoop().execute(() -> {
                         try {
                             if (err != null) {
@@ -820,16 +995,16 @@ final class MseMediaServer implements AutoCloseable {
                                         err.toString().getBytes(StandardCharsets.UTF_8), "text/plain");
                                 return;
                             }
-                            if (upstreamResponse.statusCode() >= 400) {
-                                writeHttp(ctx, request, HttpResponseStatus.valueOf(upstreamResponse.statusCode()),
-                                        ("upstream " + upstreamResponse.statusCode())
+                            if (upstreamResponse.status() >= 400) {
+                                writeHttp(ctx, request, HttpResponseStatus.valueOf(upstreamResponse.status()),
+                                        ("upstream " + upstreamResponse.status())
                                                 .getBytes(StandardCharsets.UTF_8),
                                         "text/plain");
                                 return;
                             }
-                            String contentType = upstreamResponse.headers()
-                                    .firstValue("content-type")
-                                    .orElse("application/octet-stream");
+                            String contentType = upstreamResponse.contentType() == null
+                                    ? "application/octet-stream"
+                                    : upstreamResponse.contentType();
                             writeProxiedUpstream(ctx, request, upstream, upstreamResponse.body(), contentType);
                         } finally {
                             request.release();
@@ -931,6 +1106,12 @@ final class MseMediaServer implements AutoCloseable {
             resyncPresentationToControlClients();
             return;
         }
+        if (payload.contains("\"event\":\"presented\"")) {
+            picturePresented = true;
+            clock.notePresented();
+            onPresented.run();
+            return;
+        }
         if (payload.contains("\"event\":\"ended\"")) {
             log.info("MSE HLS ended");
             // Keep hlsActive so /playback-info still comes from the player clock.
@@ -939,11 +1120,12 @@ final class MseMediaServer implements AutoCloseable {
             hlsPaused = true;
             double dur = hlsDurationSeconds();
             if (dur <= 0) {
-                dur = Math.max(positionBaseSeconds, currentHlsPositionSeconds());
+                dur = currentHlsPositionSeconds();
             }
-            positionBaseSeconds = dur;
-            positionAnchorNanos = 0;
-            scrubHoldSeconds = -1;
+            if (dur > 0) {
+                clock.setDurationSeconds(dur);
+            }
+            clock.markEnded();
             if (dur > 0) {
                 lastPlayback.set(new PlaybackSnapshot(dur, dur, 1, "hls"));
             }
@@ -970,9 +1152,15 @@ final class MseMediaServer implements AutoCloseable {
             }
             // Once the browser has a real media clock, gently sync so we do not drift
             // forever on wall-clock alone — but never while scrubbing or before first media.
-            if (!hlsPaused && !hlsEnded && scrubHoldSeconds < 0 && position > 0.5) {
-                positionBaseSeconds = position;
-                positionAnchorNanos = System.nanoTime();
+            // A segmented reload can report an earlier currentTime; walking /playback-info
+            // backward makes the sender timeline jump behind the picture.
+            if (!hlsPaused && !hlsEnded && position > 0.05) {
+                double reported = currentHlsPositionSeconds();
+                if (!clock.noteMediaSample(position)) {
+                    if (position + HlsPlaybackClock.BACKWARD_SLACK_SECONDS < reported) {
+                        log.debug("MSE HLS clock ignored backward sample {} < {}", position, reported);
+                    }
+                }
             }
             return;
         }

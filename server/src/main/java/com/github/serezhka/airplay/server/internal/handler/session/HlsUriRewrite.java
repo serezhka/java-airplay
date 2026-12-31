@@ -49,15 +49,49 @@ public final class HlsUriRewrite {
     }
 
     /**
+     * No CDN byte has been timed when the master arrives. First rung is the highest
+     * AVC variant at or below this BANDWIDTH that fits the advertised display.
+     * A ladder that is entirely above the budget starts at its lowest fitting rung:
+     * opening the top of an unmeasured ladder has been answered with FCUP 404, after
+     * which every later mediadata in that session also 404'd.
+     */
+    public static final long STARTUP_BANDWIDTH_BPS = 2_500_000L;
+
+    /** Display caps plus the startup bandwidth budget. Zero display fields mean "no cap". */
+    public record VariantConstraints(int maxWidth, int maxHeight, double maxFps, long maxBandwidthBps) {
+        public static VariantConstraints startup(int maxWidth, int maxHeight, int maxFps) {
+            return new VariantConstraints(maxWidth, maxHeight, maxFps, STARTUP_BANDWIDTH_BPS);
+        }
+    }
+
+    private static final VariantConstraints DEFAULT_CONSTRAINTS = VariantConstraints.startup(1920, 1080, 60);
+
+    /**
      * Keep H.264 ({@code avc1}) variants only. Some masters mix AVC + VP9/AV1; a single
      * HLS consumer cannot switch video codecs mid-playlist.
      * <p>
      * Drops subtitles and every audio rendition except one default per {@code GROUP-ID}
      * referenced by the remaining variant ({@code DEFAULT=YES}, else the first). Keeps a
-     * single AVC video variant (highest bandwidth). Extra renditions make some
-     * demuxers probe every playlist before the first frame on a full master.
+     * single AVC video variant chosen by {@link #pickStartupVariant(List, VariantConstraints)}.
+     * Extra renditions make some demuxers probe every playlist before the first frame,
+     * and each probe is a reverse FCUP.
      */
     public static String preferAvcVariants(String masterPlaylist) {
+        return preferAvcVariants(masterPlaylist, Set.of(), DEFAULT_CONSTRAINTS);
+    }
+
+    /**
+     * Same as {@link #preferAvcVariants(String)}, but skip video URIs the sender already
+     * answered with FCUP 404 (or empty body).
+     */
+    public static String preferAvcVariants(String masterPlaylist, Set<String> excludeVideoUris) {
+        return preferAvcVariants(masterPlaylist, excludeVideoUris, DEFAULT_CONSTRAINTS);
+    }
+
+    public static String preferAvcVariants(String masterPlaylist, Set<String> excludeVideoUris,
+                                           VariantConstraints constraints) {
+        VariantConstraints limits = constraints == null ? DEFAULT_CONSTRAINTS : constraints;
+        Set<String> excluded = normalizeExclude(excludeVideoUris);
         String[] lines = masterPlaylist.split("\\R", -1);
         List<String> headers = new ArrayList<>();
         List<String> audioMedia = new ArrayList<>();
@@ -69,7 +103,7 @@ public final class HlsUriRewrite {
             if (line.startsWith("#EXT-X-STREAM-INF:")) {
                 String info = line;
                 String uri = (i + 1 < lines.length) ? lines[++i] : "";
-                if (isAvcStreamInfo(info)) {
+                if (isAvcStreamInfo(info) && !excluded.contains(stripQuery(uri))) {
                     variants.add(info);
                     variants.add(uri);
                     extractAttr(info, "AUDIO").ifPresent(audioGroups::add);
@@ -90,19 +124,14 @@ public final class HlsUriRewrite {
         }
 
         if (variants.isEmpty()) {
+            // Every AVC URI was excluded (or none existed) — leave the body unchanged.
             return masterPlaylist;
         }
-        int best = 0;
-        long bestBandwidth = -1;
-        for (int i = 0; i < variants.size(); i += 2) {
-            long bandwidth = extractAttr(variants.get(i), "BANDWIDTH")
-                    .map(HlsUriRewrite::parseLong)
-                    .orElse(0L);
-            if (bandwidth >= bestBandwidth) {
-                bestBandwidth = bandwidth;
-                best = i;
-            }
-        }
+        // First pick stays inside the startup budget. After that URI 404s, the sender
+        // may only have built the playlist for the largest rung the display can show.
+        int best = excluded.isEmpty()
+                ? pickStartupVariant(variants, limits)
+                : pickHighestFitting(variants, limits);
         String chosenInfo = variants.get(best);
         String chosenUri = variants.get(best + 1);
         audioGroups.clear();
@@ -123,12 +152,139 @@ public final class HlsUriRewrite {
         return out.toString();
     }
 
+    /**
+     * Highest BANDWIDTH at or below the startup budget among variants that fit the
+     * display. If every fitting rung is above the budget, the lowest fitting rung.
+     * If none fit the display, the same rule over the whole AVC list.
+     */
+    static int pickStartupVariant(List<String> variants, VariantConstraints limits) {
+        List<Integer> fitting = new ArrayList<>();
+        for (int i = 0; i < variants.size(); i += 2) {
+            if (fitsDisplay(variants.get(i), limits)) {
+                fitting.add(i);
+            }
+        }
+        if (fitting.isEmpty()) {
+            for (int i = 0; i < variants.size(); i += 2) {
+                fitting.add(i);
+            }
+        }
+        int bestUnder = -1;
+        long bestUnderBandwidth = -1;
+        int lowest = fitting.get(0);
+        long lowestBandwidth = Long.MAX_VALUE;
+        long budget = limits.maxBandwidthBps() > 0 ? limits.maxBandwidthBps() : Long.MAX_VALUE;
+        for (int index : fitting) {
+            long bandwidth = extractAttr(variants.get(index), "BANDWIDTH")
+                    .map(HlsUriRewrite::parseLong)
+                    .orElse(0L);
+            if (bandwidth < lowestBandwidth) {
+                lowestBandwidth = bandwidth;
+                lowest = index;
+            }
+            if (bandwidth <= budget && bandwidth >= bestUnderBandwidth) {
+                bestUnderBandwidth = bandwidth;
+                bestUnder = index;
+            }
+        }
+        return bestUnder >= 0 ? bestUnder : lowest;
+    }
+
+    /** Largest BANDWIDTH that fits the display. Used once the startup rung has failed. */
+    static int pickHighestFitting(List<String> variants, VariantConstraints limits) {
+        int bestFit = -1;
+        long bestFitBandwidth = -1;
+        int bestAny = 0;
+        long bestAnyBandwidth = -1;
+        for (int i = 0; i < variants.size(); i += 2) {
+            long bandwidth = extractAttr(variants.get(i), "BANDWIDTH")
+                    .map(HlsUriRewrite::parseLong)
+                    .orElse(0L);
+            if (bandwidth >= bestAnyBandwidth) {
+                bestAnyBandwidth = bandwidth;
+                bestAny = i;
+            }
+            if (fitsDisplay(variants.get(i), limits) && bandwidth >= bestFitBandwidth) {
+                bestFitBandwidth = bandwidth;
+                bestFit = i;
+            }
+        }
+        return bestFit >= 0 ? bestFit : bestAny;
+    }
+
+    private static boolean fitsDisplay(String streamInf, VariantConstraints limits) {
+        if (limits.maxHeight() > 0 && height(streamInf) > limits.maxHeight()) {
+            return false;
+        }
+        if (limits.maxWidth() > 0 && width(streamInf) > limits.maxWidth()) {
+            return false;
+        }
+        return limits.maxFps() <= 0 || frameRate(streamInf) <= limits.maxFps();
+    }
+
+    private static double frameRate(String streamInf) {
+        return extractAttr(streamInf, "FRAME-RATE")
+                .map(HlsUriRewrite::parseDouble)
+                .orElse(0.0);
+    }
+
+    private static int height(String streamInf) {
+        return resolutionPart(streamInf, false);
+    }
+
+    private static int width(String streamInf) {
+        return resolutionPart(streamInf, true);
+    }
+
+    private static int resolutionPart(String streamInf, boolean width) {
+        String res = extractAttr(streamInf, "RESOLUTION").orElse("");
+        int x = res.indexOf('x');
+        if (x < 0) {
+            return 0;
+        }
+        String part = width ? res.substring(0, x) : (x + 1 < res.length() ? res.substring(x + 1) : "");
+        try {
+            return Integer.parseInt(part.trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private static double parseDouble(String value) {
+        try {
+            return Double.parseDouble(value);
+        } catch (NumberFormatException e) {
+            return 0.0;
+        }
+    }
+
     private static long parseLong(String value) {
         try {
             return Long.parseLong(value);
         } catch (NumberFormatException e) {
             return 0L;
         }
+    }
+
+    private static Set<String> normalizeExclude(Set<String> excludeVideoUris) {
+        if (excludeVideoUris == null || excludeVideoUris.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> out = new LinkedHashSet<>();
+        for (String uri : excludeVideoUris) {
+            if (uri != null && !uri.isBlank()) {
+                out.add(stripQuery(uri));
+            }
+        }
+        return out;
+    }
+
+    private static String stripQuery(String uri) {
+        if (uri == null) {
+            return "";
+        }
+        int q = uri.indexOf('?');
+        return q >= 0 ? uri.substring(0, q) : uri;
     }
 
     /** One audio rendition per referenced group: {@code DEFAULT=YES}, otherwise the first. */

@@ -284,7 +284,7 @@ public class HlsFcupService {
         String sessionId = session.getId();
         ScheduledFuture<?> future = scheduler.schedule(() -> {
             presentationFallbacks.remove(sessionId);
-            Session current = sessionManager.getSession(sessionId);
+            Session current = sessionManager.findSession(sessionId);
             if (current == null) {
                 return;
             }
@@ -444,8 +444,11 @@ public class HlsFcupService {
         if (hls != null) {
             requestId = hls.nextFcupRequestId();
         }
-        log.debug("FCUP request: url={}, requestId={}, session={}", listUri, requestId, session.getId());
-        byte[] requestContent = PropertyListUtil.prepareEventRequest(session.getId(), listUri, requestId);
+        int reverseSessionId = hls != null ? hls.getReverseEventSessionId() : 1;
+        log.debug("FCUP request: url={}, requestId={}, reverseSessionId={}, session={}",
+                listUri, requestId, reverseSessionId, session.getId());
+        byte[] requestContent = PropertyListUtil.prepareEventRequest(
+                session.getId(), listUri, requestId, reverseSessionId);
         enqueueReverseEvent(session, requestContent);
     }
 

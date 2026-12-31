@@ -69,7 +69,7 @@ class FfmpegHlsPipelineTest {
     }
 
     @Test
-    void demuxPtsResetDoesNotJumpReportedPosition() throws Exception {
+    void scrubTargetStaysPutUntilReplacementPicture() throws Exception {
         System.setProperty("airplay.ffmpeg.hls.headless", "true");
         try {
             hls.start("http://127.0.0.1:9/missing.m3u8", 1.0);
@@ -77,9 +77,8 @@ class FfmpegHlsPipelineTest {
             hls.seek(5.0);
             assertEquals(5.0, hls.currentPositionSeconds(), 0.15);
             Thread.sleep(250);
-            double after = hls.currentPositionSeconds();
-            assertTrue(after > 5.05, "scrub clock must keep moving while ffplay is down: " + after);
-            assertTrue(after < 5.8, "scrub clock ran away: " + after);
+            assertEquals(5.0, hls.currentPositionSeconds(), 0.05,
+                    "reported position must stay at the scrub target until ffplay shows that picture");
         } finally {
             System.clearProperty("airplay.ffmpeg.hls.headless");
         }

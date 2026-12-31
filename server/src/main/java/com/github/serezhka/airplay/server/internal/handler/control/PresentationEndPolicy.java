@@ -43,8 +43,37 @@ final class PresentationEndPolicy {
         return anyHlsLeft ? Decision.KEEP : Decision.END;
     }
 
-    /** RTSP full TEARDOWN (no stream list) after local A/V/HLS cleanup. */
-    static Decision afterFullTeardown(boolean anyHlsLeft) {
-        return anyHlsLeft ? Decision.KEEP : Decision.END;
+    /**
+     * RTSP full TEARDOWN (no stream list) after local A/V/HLS cleanup.
+     * Music uses its own session; mirror video may already be up on another id.
+     */
+    static Decision afterFullTeardown(boolean anyHlsLeft, boolean anyVideoRunning) {
+        if (anyHlsLeft || anyVideoRunning) {
+            return Decision.KEEP;
+        }
+        return Decision.END;
+    }
+
+    /**
+     * Delayed end after RTSP AUDIO TEARDOWN. Music often TEARDOWN+SETUP within a second —
+     * keep while any audio/video/HLS is (or became) active; otherwise end so Chromium
+     * does not hang after a real disconnect.
+     */
+    static Decision afterAudioOnlyIdle(boolean anyAudioRunning, boolean anyVideoRunning, boolean anyHlsLeft) {
+        if (anyAudioRunning || anyVideoRunning || anyHlsLeft) {
+            return Decision.KEEP;
+        }
+        return Decision.END;
+    }
+
+    /**
+     * Control TCP dropped without TEARDOWN (phone force-quit / Wi-Fi blip). End when
+     * nothing else is presenting; keep if another session still has HLS/video.
+     */
+    static Decision afterControlChannelDrop(boolean anyHlsLeft, boolean anyVideoRunning) {
+        if (anyHlsLeft || anyVideoRunning) {
+            return Decision.KEEP;
+        }
+        return Decision.END;
     }
 }

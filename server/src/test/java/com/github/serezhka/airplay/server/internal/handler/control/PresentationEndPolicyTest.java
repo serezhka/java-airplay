@@ -40,11 +40,37 @@ class PresentationEndPolicyTest {
 
     @Test
     void fullTeardownWithoutHlsEndsPresentation() {
-        assertEquals(END, PresentationEndPolicy.afterFullTeardown(false));
+        assertEquals(END, PresentationEndPolicy.afterFullTeardown(false, false));
     }
 
     @Test
     void fullTeardownWhileOtherSessionHasHlsKeepsPresentation() {
-        assertEquals(KEEP, PresentationEndPolicy.afterFullTeardown(true));
+        assertEquals(KEEP, PresentationEndPolicy.afterFullTeardown(true, false));
+    }
+
+    @Test
+    void fullTeardownWhileMirrorVideoIsUpKeepsPresentation() {
+        assertEquals(KEEP, PresentationEndPolicy.afterFullTeardown(false, true));
+    }
+
+    @Test
+    void controlDropWithoutOtherMediaEndsPresentation() {
+        assertEquals(END, PresentationEndPolicy.afterControlChannelDrop(false, false));
+    }
+
+    @Test
+    void audioOnlyIdleEndsWhenNothingActive() {
+        assertEquals(END, PresentationEndPolicy.afterAudioOnlyIdle(false, false, false));
+    }
+
+    @Test
+    void audioOnlyIdleKeepsWhenAudioReturns() {
+        assertEquals(KEEP, PresentationEndPolicy.afterAudioOnlyIdle(true, false, false));
+    }
+
+    @Test
+    void audioOnlyIdleKeepsDuringMirrorOrHls() {
+        assertEquals(KEEP, PresentationEndPolicy.afterAudioOnlyIdle(false, true, false));
+        assertEquals(KEEP, PresentationEndPolicy.afterAudioOnlyIdle(false, false, true));
     }
 }

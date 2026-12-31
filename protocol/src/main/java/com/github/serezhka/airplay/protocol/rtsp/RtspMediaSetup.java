@@ -21,9 +21,14 @@ public class RtspMediaSetup {
 
     private String streamConnectionID;
 
+    /** True when the last {@link #setup} replaced FairPlay {@code ekey}/{@code eiv}. */
+    private boolean keyMaterialUpdated;
+
     public Optional<MediaStreamInfo> setup(InputStream rtspSetupPayload) throws Exception {
+        keyMaterialUpdated = false;
         var setup = (NSDictionary) BinaryPropertyListParser.parse(rtspSetupPayload);
         if (setup.containsKey("ekey") || setup.containsKey("eiv")) {
+            keyMaterialUpdated = true;
             ekey = (byte[]) setup.get("ekey").toJavaObject();
             eiv = (byte[]) setup.get("eiv").toJavaObject();
             if (log.isDebugEnabled()) {
@@ -85,7 +90,10 @@ public class RtspMediaSetup {
                     builder.compressionType(AudioStreamInfo.CompressionType.fromCode(compressionType));
                 }
                 if (stream.containsKey("audioFormat")) {
-                    long audioFormatCode = (int) stream.get("audioFormat"); // int or long ?!
+                    Object rawFormat = stream.get("audioFormat");
+                    long audioFormatCode = rawFormat instanceof Number n
+                            ? n.longValue()
+                            : Long.parseLong(String.valueOf(rawFormat));
                     builder.audioFormat(AudioStreamInfo.AudioFormat.fromCode(audioFormatCode));
                 }
                 if (stream.containsKey("spf")) {
@@ -112,5 +120,9 @@ public class RtspMediaSetup {
 
     public byte[] getEiv() {
         return eiv;
+    }
+
+    public boolean wasKeyMaterialUpdated() {
+        return keyMaterialUpdated;
     }
 }

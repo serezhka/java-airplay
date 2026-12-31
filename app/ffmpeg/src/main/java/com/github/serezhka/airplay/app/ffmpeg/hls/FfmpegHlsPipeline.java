@@ -1,5 +1,6 @@
 package com.github.serezhka.airplay.app.ffmpeg.hls;
 
+import com.github.serezhka.airplay.app.common.hls.HlsPlaybackClock;
 import com.github.serezhka.airplay.app.common.hls.HlsPlaybackMath;
 import com.github.serezhka.airplay.app.ffmpeg.process.FfplayProcess;
 import com.github.serezhka.airplay.app.common.support.NativeProcessLog;
@@ -48,8 +49,9 @@ public final class FfmpegHlsPipeline {
     private volatile double volumeLinear = 1.0;
     private volatile boolean fullscreen = true;
     private volatile double playlistDurationSeconds;
-    private volatile double positionBaseSeconds;
-    private volatile long positionAnchorNanos;
+    private final HlsPlaybackClock clock = new HlsPlaybackClock();
+    /** First status-line clock seen before the picture is actually moving. {@code NaN} = none. */
+    private volatile double awaitingAdvanceFrom = Double.NaN;
     private volatile long lastEndedNotifyNanos;
     private volatile Thread playbackThread;
     private volatile Process ffplayProcess;
@@ -86,10 +88,8 @@ public final class FfmpegHlsPipeline {
         userStopped.set(false);
         stopRequested.set(false);
         playlistDurationSeconds = 0;
-        positionBaseSeconds = seek;
-        // Do not run the sender clock until ffplay prints a real timestamp.
-        // Starting it here put the sender timeline several seconds ahead of the first frame.
-        positionAnchorNanos = 0;
+        clock.start(seek);
+        awaitingAdvanceFrom = Double.NaN;
         lastEndedNotifyNanos = 0;
         pictureAnnounced = false;
         replacementClockPending = false;
@@ -118,8 +118,8 @@ public final class FfmpegHlsPipeline {
         userStopped.set(false);
         stopRequested.set(false);
         playlistDurationSeconds = 0;
-        positionBaseSeconds = seekSeconds;
-        positionAnchorNanos = 0;
+        clock.start(seekSeconds);
+        awaitingAdvanceFrom = Double.NaN;
         lastEndedNotifyNanos = 0;
         pictureAnnounced = false;
         replacementClockPending = true;
@@ -144,8 +144,8 @@ public final class FfmpegHlsPipeline {
         playbackThread = null;
         uri = null;
         playlistDurationSeconds = 0;
-        positionBaseSeconds = 0;
-        positionAnchorNanos = 0;
+        clock.stop();
+        awaitingAdvanceFrom = Double.NaN;
         if (thread != null && thread.isAlive()) {
             thread.interrupt();
             try {
@@ -163,7 +163,7 @@ public final class FfmpegHlsPipeline {
         if (!isActive() || ended.get()) {
             return;
         }
-        positionBaseSeconds = currentPositionSeconds();
+        clock.pauseAt(currentPositionSeconds());
         paused.set(true);
         // Freeze ffplay in place. Destroying it closes the SDL window (desktop shows through)
         // and a following /scrub has to reopen from scratch. Unix SIGSTOP / Windows NtSuspend
@@ -171,7 +171,7 @@ public final class FfmpegHlsPipeline {
         if (!signalFfplay("STOP")) {
             destroyFfplay();
         }
-        log.debug("HLS paused at {}s", positionBaseSeconds);
+        log.debug("HLS paused at {}s", clock.positionSeconds());
     }
 
     public void resume() {
@@ -179,16 +179,16 @@ public final class FfmpegHlsPipeline {
             return;
         }
         if (ended.get()) {
-            log.debug("HLS resume ignored at EOS ({}s); waiting for next playlist", positionBaseSeconds);
+            log.debug("HLS resume ignored at EOS ({}s); waiting for next playlist", clock.positionSeconds());
             return;
         }
         paused.set(false);
-        positionAnchorNanos = System.nanoTime();
+        clock.resume();
         if (!signalFfplay("CONT")) {
-            pendingSeekSeconds.set(positionBaseSeconds);
-            log.debug("HLS resume reopening from {}s", positionBaseSeconds);
+            pendingSeekSeconds.set(clock.positionSeconds());
+            log.debug("HLS resume reopening from {}s", clock.positionSeconds());
         } else {
-            log.debug("HLS resumed from {}s", positionBaseSeconds);
+            log.debug("HLS resumed from {}s", clock.positionSeconds());
         }
     }
 
@@ -201,8 +201,11 @@ public final class FfmpegHlsPipeline {
         }
         ended.set(false);
         paused.set(false);
-        positionBaseSeconds = positionSeconds;
-        positionAnchorNanos = System.nanoTime();
+        // Stay on the scrub target until the replacement picture is moving.
+        // Starting the wall clock here made the sender timeline run while the
+        // window was still showing the previous frame.
+        clock.seekUntilPicture(positionSeconds);
+        awaitingAdvanceFrom = Double.NaN;
         replacementClockPending = true;
         pendingSeekSeconds.set(positionSeconds);
         // Leave the current ffplay stopped so its window stays up. The playback thread
@@ -256,17 +259,14 @@ public final class FfmpegHlsPipeline {
     public double currentPositionSeconds() {
         if (ended.get()) {
             double dur = durationSeconds();
-            return dur > 0 ? dur : positionBaseSeconds;
+            return dur > 0 ? dur : clock.positionSeconds();
         }
-        if (paused.get() || positionAnchorNanos == 0) {
-            return positionBaseSeconds;
+        if (playlistDurationSeconds > 0) {
+            clock.setDurationSeconds(playlistDurationSeconds);
         }
-        // Keep the scrub clock moving while ffplay is stopped or reopening. Freezing
-        // here left /playback-info stuck and the sender showed pause.
-        double elapsed = (System.nanoTime() - positionAnchorNanos) / 1_000_000_000.0;
-        double wall = Math.max(0, positionBaseSeconds + elapsed);
-        double playlist = playlistDurationSeconds;
-        return playlist > 0 ? Math.min(wall, playlist) : wall;
+        // Wall clock only after a picture is on screen. Running it while ffplay is
+        // still opening left the sender timeline ahead of the window.
+        return clock.positionSeconds();
     }
 
     public double durationSeconds() {
@@ -354,16 +354,16 @@ public final class FfmpegHlsPipeline {
             double startAt;
             if (reuseFrozen) {
                 process = existing;
-                startAt = positionBaseSeconds;
+                startAt = clock.positionSeconds();
                 startedAtNanos = System.nanoTime();
-                positionAnchorNanos = startedAtNanos;
+                clock.latch(startAt);
             } else {
                 Double seek = pendingSeekSeconds.getAndSet(null);
-                startAt = seek != null && seek > 0.05 ? seek : positionBaseSeconds;
+                startAt = seek != null && seek > 0.05 ? seek : clock.positionSeconds();
                 if (startAt > 0.05) {
-                    positionBaseSeconds = startAt;
-                } else if (positionAnchorNanos == 0) {
-                    positionBaseSeconds = 0;
+                    clock.seekUntilPicture(startAt);
+                } else if (!clock.isPresented()) {
+                    clock.start(0);
                 }
                 if (existing != null && existing.isAlive()) {
                     Process alreadyHeld = heldFrame;
@@ -446,15 +446,19 @@ public final class FfmpegHlsPipeline {
                         }
                         continue;
                     }
-                    destroyLoose(held);
-                    if (heldFrame == held) {
-                        heldFrame = null;
+                    if (shown || !process.isAlive()) {
+                        destroyLoose(held);
+                        if (heldFrame == held) {
+                            heldFrame = null;
+                        }
+                        log.debug("HLS previous frame dropped (replacement picture={})", shown);
+                    } else {
+                        log.debug("HLS replacement still opening; keeping the held frame");
                     }
-                    log.debug("HLS previous frame dropped (replacement picture={})", shown);
                 } else if (Boolean.parseBoolean(System.getProperty("airplay.ffmpeg.hls.headless", "false"))) {
                     // Brief wait for a real status-line latch before the headless fallback.
                     long deadline = System.nanoTime() + 2_000_000_000L;
-                    while (System.nanoTime() < deadline && positionAnchorNanos == 0
+                    while (System.nanoTime() < deadline && !clock.isPresented()
                             && process.isAlive()
                             && epoch.get() == myEpoch
                             && !stopRequested.get()) {
@@ -481,6 +485,13 @@ public final class FfmpegHlsPipeline {
                         markEndedAndRefresh("ENDLIST", myEpoch);
                         destroyFfplay();
                         return;
+                    }
+                    Process held = heldFrame;
+                    if (held != null && held != process && clock.isPresented()) {
+                        destroyLoose(held);
+                        if (heldFrame == held) {
+                            heldFrame = null;
+                        }
                     }
                     sleepQuiet(50);
                 }
@@ -665,8 +676,9 @@ public final class FfmpegHlsPipeline {
         ended.set(true);
         double dur = durationSeconds();
         if (dur > 0) {
-            positionBaseSeconds = dur;
+            clock.setDurationSeconds(dur);
         }
+        clock.markEnded();
         log.info("HLS ended ({}), requesting playlist refresh for {}", reason, uri);
         onEnded.run();
     }
@@ -690,38 +702,49 @@ public final class FfmpegHlsPipeline {
      */
     private void latchHeadlessWallClockIfNeeded(double startAt, Process process) {
         boolean headless = Boolean.parseBoolean(System.getProperty("airplay.ffmpeg.hls.headless", "false"));
-        if (!headless || positionAnchorNanos != 0 || process == null || !process.isAlive()) {
+        if (!headless || clock.isPresented() || process == null || !process.isAlive()) {
             return;
         }
         log.info("HLS headless: wall-clock latch without ffplay status line (ss={})",
                 startAt > 0.05 ? String.format(Locale.US, "%.3f", startAt) : "0");
-        positionBaseSeconds = Math.max(0, startAt);
-        positionAnchorNanos = System.nanoTime();
+        clock.latch(Math.max(0, startAt));
         notePicture();
     }
 
-    /** First real ffplay clock. Until then the reported position does not advance. */
+    /** First real ffplay clock. Until the picture is moving, the reported position does not advance. */
     private void noteClock(double clockSeconds) {
-        if (positionAnchorNanos == 0) {
-            positionBaseSeconds = clockSeconds;
-            positionAnchorNanos = System.nanoTime();
-            log.debug("HLS clock latched at {}s", String.format(Locale.US, "%.3f", clockSeconds));
+        if (replacementClockPending) {
+            double target = clock.positionSeconds();
+            // Preroll often prints the container start while the window is still on the old frame.
+            if (target > 1.0 && clockSeconds + 0.75 < target) {
+                return;
+            }
+        }
+        if (clock.isPresented() && !replacementClockPending) {
+            notePicture();
+            return;
+        }
+        // One sample is the demux clock, not a frame on screen. Wait until it moves.
+        if (Double.isNaN(awaitingAdvanceFrom)) {
+            awaitingAdvanceFrom = clockSeconds;
+            return;
+        }
+        if (clockSeconds < awaitingAdvanceFrom + 0.12) {
+            return;
         }
         if (replacementClockPending) {
             replacementClockPending = false;
-            // The status clock is the real picture. Do not walk the sender backward
-            // onto an earlier keyframe; only adopt it when it is at or ahead of us.
-            if (clockSeconds + 0.05 >= positionBaseSeconds) {
-                positionBaseSeconds = clockSeconds;
-                positionAnchorNanos = System.nanoTime();
-            }
-            log.debug("HLS seek picture at {}s", String.format(Locale.US, "%.3f", currentPositionSeconds()));
+            log.debug("HLS seek picture at {}s", String.format(Locale.US, "%.3f", clockSeconds));
             try {
                 onSeekDisplayed.run();
             } catch (RuntimeException e) {
                 log.warn("HLS seek picture callback failed: {}", e.toString());
             }
+        } else {
+            log.debug("HLS clock latched at {}s", String.format(Locale.US, "%.3f", clockSeconds));
         }
+        clock.latch(clockSeconds);
+        awaitingAdvanceFrom = Double.NaN;
         notePicture();
     }
 

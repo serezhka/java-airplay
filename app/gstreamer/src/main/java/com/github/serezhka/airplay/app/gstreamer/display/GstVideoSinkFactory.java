@@ -25,7 +25,13 @@ public final class GstVideoSinkFactory {
     }
 
     public static boolean hasXimage() {
-        return Registry.get().lookupFeature("ximagesink") != null;
+        if (Registry.get().lookupFeature("ximagesink") == null) {
+            return false;
+        }
+        // The plugin can be installed while no X display is available (macOS
+        // without XQuartz). ximagesink then fails to open and the pipeline dies.
+        String display = System.getenv("DISPLAY");
+        return display != null && !display.isBlank();
     }
 
     /**

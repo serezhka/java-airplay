@@ -1,5 +1,6 @@
 package com.github.serezhka.airplay.app.ffmpeg;
 
+import com.github.serezhka.airplay.app.common.handoff.PictureHandoff;
 import com.github.serezhka.airplay.app.common.hls.HlsPlaybackMath;
 import com.github.serezhka.airplay.app.common.support.NativeProcessLog;
 import com.github.serezhka.airplay.app.ffmpeg.audio.FfplayPcmSink;
@@ -13,23 +14,46 @@ import com.github.serezhka.airplay.protocol.media.VideoStreamInfo;
 import com.github.serezhka.airplay.server.Playback;
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Slf4j
 public class FFmpegPlayer implements Playback {
 
     private static final long VIDEO_FLUSH_INTERVAL_NS = TimeUnit.MILLISECONDS.toNanos(8);
+    /** Let the next fullscreen window map before the previous ffplay is destroyed. */
+    private static final long WINDOW_COVER_MS = 400;
+    /** Safety: a parked mirror window must not stay up if the next picture never arrives. */
+    private static final long COVER_TIMEOUT_MS = 12_000;
+    private static final int DEFER_CAP = 6 * 1024 * 1024;
 
     private final int fps;
     private final boolean fullscreen;
     private final FfmpegHlsPipeline hls = new FfmpegHlsPipeline();
+    private final PictureHandoff handoff = new PictureHandoff();
+    private final ScheduledExecutorService handoffExec = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "ffmpeg-handoff");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final AtomicLong holdGen = new AtomicLong();
+    private final AtomicLong coverGen = new AtomicLong();
+    private final Object coverLock = new Object();
     private final Object videoLock = new Object();
     private final Object audioLock = new Object();
     private volatile Playback.Observer observer = Playback.Observer.NONE;
     private Process h264Process;
     private OutputStream h264Out;
+    /** Mirror bytes received while the HLS window is being held. */
+    private ByteArrayOutputStream deferredVideo;
+    /** Frozen mirror ffplay kept on screen until the next picture replaces it. */
+    private Process cover;
+    private OutputStream coverOut;
     private long lastVideoFlushNanos;
     private LibavAlacDecoder alacDecoder;
     private LibavAacDecoder aacDecoder;
@@ -51,33 +75,59 @@ public class FFmpegPlayer implements Playback {
         this.fullscreen = fullscreen;
         hls.setFullscreen(fullscreen);
         hls.setOnEnded(() -> observer.onEnded());
-        hls.setOnPresented(() -> observer.onPresented());
+        hls.setOnPresented(() -> {
+            releaseCoverAfter(0);
+            observer.onPresented();
+        });
         hls.setOnSeekDisplayed(() -> observer.onSeekDisplayed());
+        Runtime.getRuntime().addShutdownHook(new Thread(this::shutdownQuietly, "ffmpeg-player-shutdown"));
         log.info("FFmpeg debug log: {}; fullscreen={}", NativeProcessLog.playerLogFile("ffmpeg"), fullscreen);
+    }
+
+    /** Parked/paused ffplay ignores SIGTERM until CONT; tear children down if the JVM exits. */
+    private void shutdownQuietly() {
+        try {
+            onPresentationEnded();
+        } catch (Throwable ignored) {
+            // JVM is exiting.
+        }
     }
 
     @Override
     public void onVideoFormat(VideoStreamInfo videoStreamInfo) {
-        // Release HLS before starting the mirror ffplay (shared display).
-        hls.stop();
-        synchronized (videoLock) {
-            stopVideoProcessLocked();
-            try {
-                // Video-only: -an + dummy SDL audio (see FfplayProcess.applyDisplayEnv).
-                h264Process = FfplayProcess.startH264Pipe(this.fps, this.fullscreen);
-                h264Out = h264Process.getOutputStream();
-                lastVideoFlushNanos = 0;
-            } catch (IOException e) {
-                h264Process = null;
-                h264Out = null;
-                throw new IllegalStateException("Failed to start ffplay. Make sure it is available on PATH.", e);
+        if (handoff.onMirrorFormat() == PictureHandoff.Action.DEFER_MIRROR) {
+            // A following playlist usually arrives within the hold. Starting mirror
+            // now would cover the held frame and then close it again.
+            synchronized (videoLock) {
+                deferredVideo = new ByteArrayOutputStream();
             }
+            if (!handoff.isHolding()) {
+                long gen = holdGen.incrementAndGet();
+                handoffExec.schedule(() -> deferredMirrorElapsed(gen),
+                        PictureHandoff.MIRROR_GRACE_MS, TimeUnit.MILLISECONDS);
+            }
+            return;
+        }
+        discardDeferred();
+        beginMirror();
+        releaseCoverAfter(WINDOW_COVER_MS);
+        if (hls.isActive()) {
+            scheduleReleaseHls();
         }
     }
 
     @Override
     public void onVideo(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return;
+        }
         synchronized (videoLock) {
+            if (deferredVideo != null) {
+                if (deferredVideo.size() < DEFER_CAP) {
+                    deferredVideo.write(bytes, 0, bytes.length);
+                }
+                return;
+            }
             if (h264Process == null || !h264Process.isAlive() || h264Out == null) {
                 throw new IllegalStateException("ffplay is not running");
             }
@@ -96,9 +146,35 @@ public class FFmpegPlayer implements Playback {
 
     @Override
     public void onVideoSrcDisconnect() {
+        discardDeferred();
+        handoff.onMirrorDisconnected();
+        Process frozen;
+        OutputStream frozenOut;
+        synchronized (videoLock) {
+            frozen = h264Process;
+            frozenOut = h264Out;
+            h264Process = null;
+            h264Out = null;
+        }
+        if (frozen != null && frozen.isAlive()) {
+            parkCover(frozen, frozenOut);
+            return;
+        }
+        if (frozen != null) {
+            FfplayProcess.destroy(frozen);
+        }
+    }
+
+    @Override
+    public void onPresentationEnded() {
+        holdGen.incrementAndGet();
+        handoff.reset();
+        discardDeferred();
+        hls.stop();
         synchronized (videoLock) {
             stopVideoProcessLocked();
         }
+        releaseCoverAfter(0);
     }
 
     @Override
@@ -156,6 +232,9 @@ public class FFmpegPlayer implements Playback {
 
     @Override
     public void onPlaylist(String playlistUri) {
+        holdGen.incrementAndGet();
+        handoff.onPlaylist();
+        discardDeferred();
         Double seek = pendingStartSeekSeconds;
         pendingStartSeekSeconds = null;
         hls.start(playlistUri, volumeLinear, seek != null ? seek : 0);
@@ -164,7 +243,30 @@ public class FFmpegPlayer implements Playback {
     @Override
     public void onPlaylistRemoved() {
         pendingStartSeekSeconds = null;
-        hls.stop();
+        if (!hls.isActive() || hls.isEnded()) {
+            hls.stop();
+            return;
+        }
+        // Freeze the fullscreen window. The next item replaces it in place;
+        // a real mirror wins after the hold; otherwise the window closes.
+        hls.pause();
+        handoff.onPlaylistRemoved();
+        long gen = holdGen.incrementAndGet();
+        handoffExec.schedule(() -> holdElapsed(gen), PictureHandoff.HOLD_MS, TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public void onHlsClientDisconnected() {
+        pendingStartSeekSeconds = null;
+        // Keep the last frame. Destroying ffplay here opens the desktop until mirror maps.
+        // Pause stops the clip; the window stays until mirror covers it or the hold ends.
+        if (hls.isActive() && !hls.isEnded()) {
+            hls.pause();
+        }
+        handoff.onPlaylistRemoved();
+        long gen = holdGen.incrementAndGet();
+        handoffExec.schedule(() -> holdElapsed(gen), PictureHandoff.HOLD_MS, TimeUnit.MILLISECONDS);
+        log.info("HLS client disconnected, last frame held");
     }
 
     @Override
@@ -233,9 +335,25 @@ public class FFmpegPlayer implements Playback {
         return hls.isActive();
     }
 
+    boolean isHolding() {
+        return handoff.isHolding();
+    }
+
     boolean isVideoProcessAlive() {
         synchronized (videoLock) {
             return h264Process != null && h264Process.isAlive();
+        }
+    }
+
+    boolean isMirrorDeferred() {
+        synchronized (videoLock) {
+            return deferredVideo != null;
+        }
+    }
+
+    boolean isCoverAlive() {
+        synchronized (coverLock) {
+            return cover != null && cover.isAlive();
         }
     }
 
@@ -285,6 +403,152 @@ public class FFmpegPlayer implements Playback {
             closeAudioDecoders();
             throw new IllegalStateException("Failed to start libav AAC-ELD → ffplay PCM sink", e);
         }
+    }
+
+    private void beginMirror() {
+        synchronized (videoLock) {
+            beginMirrorLocked();
+        }
+    }
+
+    private void beginMirrorLocked() {
+        stopVideoProcessLocked();
+        try {
+            // Video-only: -an + dummy SDL audio (see FfplayProcess.applyDisplayEnv).
+            h264Process = FfplayProcess.startH264Pipe(this.fps, this.fullscreen);
+            h264Out = h264Process.getOutputStream();
+            lastVideoFlushNanos = 0;
+        } catch (IOException e) {
+            h264Process = null;
+            h264Out = null;
+            throw new IllegalStateException("Failed to start ffplay. Make sure it is available on PATH.", e);
+        }
+    }
+
+    private void scheduleReleaseHls() {
+        long gen = holdGen.incrementAndGet();
+        boolean headless = Boolean.getBoolean("airplay.ffmpeg.hls.headless");
+        long delay = headless ? 0 : WINDOW_COVER_MS;
+        handoffExec.schedule(() -> {
+            if (holdGen.get() != gen) {
+                return;
+            }
+            hls.stop();
+            releaseCoverAfter(0);
+        }, delay, TimeUnit.MILLISECONDS);
+    }
+
+    private void deferredMirrorElapsed(long gen) {
+        if (holdGen.get() != gen) {
+            return;
+        }
+        boolean startMirror;
+        synchronized (videoLock) {
+            startMirror = deferredVideo != null && handoff.isMirrorWaiting();
+        }
+        if (!startMirror) {
+            discardDeferred();
+            return;
+        }
+        holdElapsed(gen);
+    }
+
+    private void holdElapsed(long gen) {
+        if (!holdGen.compareAndSet(gen, gen + 1)) {
+            return;
+        }
+        boolean startMirror;
+        synchronized (videoLock) {
+            startMirror = deferredVideo != null && handoff.isMirrorWaiting();
+        }
+        PictureHandoff.Action elapsed = handoff.onHoldElapsed();
+        if (!startMirror) {
+            discardDeferred();
+            if (elapsed == PictureHandoff.Action.CLEAR || hls.isActive()) {
+                hls.stop();
+            }
+            releaseCoverAfter(0);
+            return;
+        }
+        handoff.onMirrorGraceElapsed();
+        synchronized (videoLock) {
+            beginMirrorLocked();
+            ByteArrayOutputStream buffered = deferredVideo;
+            deferredVideo = null;
+            if (buffered != null && buffered.size() > 0 && h264Out != null) {
+                try {
+                    h264Out.write(buffered.toByteArray());
+                    h264Out.flush();
+                } catch (IOException e) {
+                    log.debug("Deferred mirror flush failed: {}", e.toString());
+                }
+            }
+        }
+        scheduleReleaseHls();
+    }
+
+    private void discardDeferred() {
+        synchronized (videoLock) {
+            deferredVideo = null;
+        }
+    }
+
+    /** SIGSTOP keeps the last mirror frame. Closing stdin would make ffplay exit and show the desktop. */
+    private void parkCover(Process process, OutputStream out) {
+        FfplayProcess.signal(process, "STOP");
+        Process previous;
+        OutputStream previousOut;
+        long gen;
+        synchronized (coverLock) {
+            previous = cover;
+            previousOut = coverOut;
+            cover = process;
+            coverOut = out;
+            gen = coverGen.incrementAndGet();
+        }
+        if (previous != null && previous != process) {
+            destroyParked(previous, previousOut);
+        }
+        handoffExec.schedule(() -> {
+            synchronized (coverLock) {
+                if (coverGen.get() != gen || cover != process) {
+                    return;
+                }
+            }
+            releaseCoverAfter(0);
+        }, COVER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void releaseCoverAfter(long delayMs) {
+        Process parked;
+        OutputStream parkedOut;
+        synchronized (coverLock) {
+            coverGen.incrementAndGet();
+            parked = cover;
+            parkedOut = coverOut;
+            cover = null;
+            coverOut = null;
+        }
+        if (parked == null) {
+            return;
+        }
+        if (delayMs <= 0) {
+            destroyParked(parked, parkedOut);
+            return;
+        }
+        handoffExec.schedule(() -> destroyParked(parked, parkedOut), delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private static void destroyParked(Process process, OutputStream out) {
+        if (out != null) {
+            try {
+                out.close();
+            } catch (IOException ignored) {
+                // The window is going away.
+            }
+        }
+        FfplayProcess.signal(process, "CONT");
+        FfplayProcess.destroy(process);
     }
 
     private void stopVideoProcessLocked() {

@@ -2,9 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
   workflow_dispatch:
     inputs:
       bench:
@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           java-version: '21'
           distribution: temurin
@@ -47,7 +47,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           java-version: '21'
           distribution: temurin
@@ -60,7 +60,8 @@ jobs:
       - name: Integration test
         # Windows GST cold compile + suite can exceed 5m when the runner is slow.
         # MSE cold Chromium + Playwright deps can also take a few minutes.
-        timeout-minutes: 12
+        # Extra mirror↔HLS lifecycle cases add a few minutes on a loaded runner.
+        timeout-minutes: 18
         shell: bash
         run: |
           TASK=":app:${{ matrix.player }}:${{ matrix.player }}IntegrationTest"
@@ -107,7 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           java-version: '21'
           distribution: temurin

@@ -42,4 +42,13 @@ class ScrubClockTest {
         clock.clear();
         assertEquals(42.0, clock.report(42.0, 60.0), 0.001);
     }
+
+    @Test
+    void stalledDemuxFollowsWallClock() {
+        ScrubClock clock = new ScrubClock();
+        assertEquals(86.2, clock.report(86.2, 86.2), 0.001);
+        assertEquals(86.2, clock.report(86.2, 88.0), 0.001);
+        assertEquals(90.4, clock.report(86.2, 90.4), 0.001);
+        assertEquals(92.0, clock.report(86.2, 92.0), 0.001);
+    }
 }
